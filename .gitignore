@@ -1,0 +1,40 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+.env
+.env.*
+
+# Rust / Tauri build output
+src-tauri/target/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Generated QA captures and renderer exports
+tests/*.png
+tests/*.jpg
+tests/*.jpeg
+tests/fixture_project/exports/
+tests/fixture_project/contact-sheet.png
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

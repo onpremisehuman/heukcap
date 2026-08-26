@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Render a Focus Capture project without modifying its source recording."""
+
+from __future__ import annotations
+
+import bisect
+import json
+import math
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+
+def read_json(path: Path, fallback):
+    if not path.exists():
+        return fallback
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def color_bgr(value: str) -> np.ndarray:
+    value = value.lstrip("#")
+    if len(value) != 6:
+        value = "111827"
+    return np.array([int(value[4:6], 16), int(value[2:4], 16), int(value[0:2], 16)], dtype=np.float32)
+
+
+def color_tuple(value: str) -> tuple[int, int, int]:
+    color = color_bgr(value)
+    return int(color[0]), int(color[1]), int(color[2])
+
+
+def smoothstep(value: float) -> float:
+    value = max(0.0, min(1.0, value))
+    return value * value * (3.0 - 2.0 * value)
+
+
+def subtract_cuts(start: float, end: float, cuts: list[dict]) -> list[tuple[float, float]]:
+    intervals = [(start, end)]
+    for cut in sorted(cuts, key=lambda item: float(item.get("start", 0))):
+        cut_start = max(start, float(cut.get("start", 0)))
+        cut_end = min(end, float(cut.get("end", 0)))
+        if cut_end <= cut_start:
+            continue
+        result: list[tuple[float, float]] = []
+        for left, right in intervals:
+            if cut_end <= left or cut_start >= right:
+                result.append((left, right))
+            else:
+                if left < cut_start:
+                    result.append((left, cut_start))
+                if cut_end < right:
+                    result.append((cut_end, right))
+        intervals = result
+    return [(left, right) for left, right in intervals if right - left > 0.02]
+
+
+def source_time_at(output_time: float, intervals: list[tuple[float, float]]) -> float:
+    remaining = output_time
+    for start, end in intervals:
+        length = end - start
+        if remaining < length:
+            return start + remaining
+        remaining -= length
+    return intervals[-1][1] - 1e-4
+
+
+def prepare_pointer(samples: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    if not samples:
+        return np.array([0.0]), np.array([[0.0, 0.0]])
+    times = np.array([float(item["t"]) for item in samples], dtype=np.float64)
+    raw = np.array([[float(item["x"]), float(item["y"])] for item in samples], dtype=np.float64)
+    smooth = np.empty_like(raw)
+    smooth[0] = raw[0]
+    velocity = np.zeros(2, dtype=np.float64)
+    for index in range(1, len(raw)):
+        dt = max(1e-4, min(0.05, times[index] - times[index - 1]))
+        # Critically damped cursor spring. Constants are original to this project.
+        stiffness = 95.0
+        damping = 19.5
+        acceleration = stiffness * (raw[index] - smooth[index - 1]) - damping * velocity
+        velocity += acceleration * dt
+        smooth[index] = smooth[index - 1] + velocity * dt
+    return times, smooth
+
+
+def pointer_at(times: np.ndarray, positions: np.ndarray, time_s: float) -> np.ndarray:
+    index = int(np.searchsorted(times, time_s, side="right")) - 1
+    index = max(0, min(index, len(times) - 1))
+    if index >= len(times) - 1:
+        return positions[index].copy()
+    span = max(1e-6, times[index + 1] - times[index])
+    amount = max(0.0, min(1.0, (time_s - times[index]) / span))
+    return positions[index] * (1.0 - amount) + positions[index + 1] * amount
+
+
+def generate_zoom_segments(
+    clicks: list[dict],
+    duration: float,
+    zoom_level: float,
+    zoom_in_duration: float,
+    zoom_hold_duration: float,
+    zoom_out_duration: float,
+) -> list[dict]:
+    left_clicks = [event for event in clicks if event.get("button", "left") == "left"]
+    if not left_clicks:
+        return []
+    groups: list[list[dict]] = []
+    for event in left_clicks:
+        if not groups:
+            groups.append([event])
+            continue
+        previous = groups[-1][-1]
+        distance = math.hypot(float(event["x"]) - float(previous["x"]), float(event["y"]) - float(previous["y"]))
+        if float(event["t"]) - float(previous["t"]) <= 0.85 and distance <= 220:
+            groups[-1].append(event)
+        else:
+            groups.append([event])
+
+    segments: list[dict] = []
+    for group in groups:
+        first, last = group[0], group[-1]
+        start = max(0.0, float(first["t"]) - min(0.18, zoom_in_duration * 0.3))
+        end = min(
+            duration,
+            max(
+                float(last["t"]) + zoom_hold_duration + zoom_out_duration,
+                start + zoom_in_duration + zoom_hold_duration + zoom_out_duration,
+            ),
+        )
+        focus_x = sum(float(item["x"]) for item in group) / len(group)
+        focus_y = sum(float(item["y"]) for item in group) / len(group)
+        candidate = {
+            "start": start,
+            "end": end,
+            "x": focus_x,
+            "y": focus_y,
+            "zoom": zoom_level,
+            "enterDuration": zoom_in_duration,
+            "leaveDuration": zoom_out_duration,
+        }
+        if segments and start < float(segments[-1]["end"]) + 0.28:
+            previous = segments[-1]
+            if math.hypot(focus_x - float(previous["x"]), focus_y - float(previous["y"])) < 300:
+                previous["end"] = max(float(previous["end"]), end)
+                previous["x"] = (float(previous["x"]) + focus_x) / 2.0
+                previous["y"] = (float(previous["y"]) + focus_y) / 2.0
+                continue
+        segments.append(candidate)
+    return segments
+
+
+def camera_at(
+    time_s: float,
+    segments: list[dict],
+    source_w: int,
+    source_h: int,
+    zoom_in_duration: float = 0.42,
+    zoom_out_duration: float = 0.55,
+) -> tuple[float, float, float]:
+    center = np.array([source_w / 2.0, source_h / 2.0], dtype=np.float64)
+    zoom = 1.0
+    best_amount = 0.0
+    for item in segments:
+        start, end = float(item["start"]), float(item["end"])
+        if not (start <= time_s <= end):
+            continue
+        enter_duration = max(0.05, float(item.get("enterDuration", zoom_in_duration)))
+        leave_duration = max(0.05, float(item.get("leaveDuration", zoom_out_duration)))
+        enter = smoothstep((time_s - start) / enter_duration)
+        leave = smoothstep((end - time_s) / leave_duration)
+        amount = min(enter, leave)
+        if amount >= best_amount:
+            target = np.array([float(item["x"]), float(item["y"])], dtype=np.float64)
+            center = center * (1.0 - amount) + target * amount
+            zoom = 1.0 + (float(item.get("zoom", 1.35)) - 1.0) * amount
+            best_amount = amount
+    return float(center[0]), float(center[1]), zoom
+
+
+def gradient_background(width: int, height: int, first: str, second: str) -> np.ndarray:
+    top = color_bgr(first)
+    bottom = color_bgr(second)
+    y = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
+    x = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :, None]
+    amount = np.clip(y * 0.72 + x * 0.28, 0.0, 1.0)
+    result = top[None, None, :] * (1.0 - amount) + bottom[None, None, :] * amount
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
+def rounded_mask(width: int, height: int, radius: int) -> np.ndarray:
+    radius = max(0, min(radius, width // 2, height // 2))
+    mask = np.zeros((height, width), dtype=np.uint8)
+    if radius == 0:
+        mask[:] = 255
+        return mask
+    cv2.rectangle(mask, (radius, 0), (width - radius, height), 255, -1)
+    cv2.rectangle(mask, (0, radius), (width, height - radius), 255, -1)
+    for center in ((radius, radius), (width - radius, radius), (radius, height - radius), (width - radius, height - radius)):
+        cv2.circle(mask, center, radius, 255, -1, lineType=cv2.LINE_AA)
+    return mask
+
+
+def blend_shape(frame: np.ndarray, draw, alpha: float) -> None:
+    if alpha <= 0.0:
+        return
+    overlay = frame.copy()
+    draw(overlay)
+    cv2.addWeighted(overlay, max(0.0, min(1.0, alpha)), frame, 1.0 - max(0.0, min(1.0, alpha)), 0, frame)
+
+
+def draw_click_effect(
+    frame: np.ndarray,
+    x: int,
+    y: int,
+    age: float,
+    style: str,
+    color_value: str,
+    size_scale: float,
+) -> None:
+    color = color_tuple(color_value)
+    size_scale = max(0.5, min(2.0, size_scale))
+
+    if style == "none" or age < 0.0:
+        return
+
+    if style == "ripple":
+        duration = 0.72
+        if age > duration:
+            return
+        for delay, weight in ((0.0, 1.0), (0.15, 0.62)):
+            local = (age - delay) / max(0.01, duration - delay)
+            if local < 0.0 or local > 1.0:
+                continue
+            eased = 1.0 - (1.0 - local) ** 3
+            radius = int((11 + 39 * eased) * size_scale)
+            alpha = (1.0 - local) ** 1.6 * weight
+            thickness = max(1, int((3.2 - local * 1.5) * size_scale))
+            blend_shape(
+                frame,
+                lambda target, radius=radius, thickness=thickness: cv2.circle(
+                    target, (x, y), radius, color, thickness, lineType=cv2.LINE_AA
+                ),
+                alpha,
+            )
+        return
+
+    if style == "glow":
+        duration = 0.52
+        if age > duration:
+            return
+        local = age / duration
+        pulse = math.sin(min(1.0, local) * math.pi)
+        for multiplier, alpha in ((2.3, 0.08), (1.65, 0.14), (1.0, 0.28)):
+            radius = max(2, int((12 + 22 * pulse) * multiplier * size_scale))
+            blend_shape(
+                frame,
+                lambda target, radius=radius: cv2.circle(target, (x, y), radius, color, -1, lineType=cv2.LINE_AA),
+                alpha * (1.0 - local),
+            )
+        blend_shape(
+            frame,
+            lambda target: cv2.circle(target, (x, y), max(2, int(8 * size_scale)), (255, 255, 255), -1, lineType=cv2.LINE_AA),
+            0.42 * (1.0 - local),
+        )
+        return
+
+    if style == "dot":
+        duration = 0.38
+        if age > duration:
+            return
+        local = age / duration
+        bounce = math.sin(local * math.pi)
+        radius = max(2, int((7 + 12 * bounce) * size_scale))
+        blend_shape(
+            frame,
+            lambda target: cv2.circle(target, (x, y), radius, color, -1, lineType=cv2.LINE_AA),
+            0.72 * (1.0 - local),
+        )
+        return
+
+    if style == "spark":
+        duration = 0.64
+        if age > duration:
+            return
+        local = age / duration
+        eased = 1.0 - (1.0 - local) ** 2
+        inner = (8 + 12 * eased) * size_scale
+        outer = (18 + 30 * eased) * size_scale
+        alpha = (1.0 - local) ** 1.35
+
+        def draw_sparks(target: np.ndarray) -> None:
+            for index in range(8):
+                angle = index * math.pi / 4.0 + (0.08 if index % 2 else 0.0)
+                start = (int(x + math.cos(angle) * inner), int(y + math.sin(angle) * inner))
+                end = (int(x + math.cos(angle) * outer), int(y + math.sin(angle) * outer))
+                cv2.line(target, start, end, color, max(1, int(2.5 * size_scale)), lineType=cv2.LINE_AA)
+                cv2.circle(target, end, max(1, int(2.2 * size_scale)), color, -1, lineType=cv2.LINE_AA)
+
+        blend_shape(frame, draw_sparks, alpha)
+
+
+def draw_cursor(
+    frame: np.ndarray,
+    x: int,
+    y: int,
+    scale: float,
+    style: str,
+    color_value: str,
+) -> None:
+    scale = max(0.5, min(2.2, scale))
+    color = color_tuple(color_value)
+    if style == "dot":
+        radius = max(5, int(9 * scale))
+        blend_shape(
+            frame,
+            lambda target: cv2.circle(target, (x + 2, y + 3), radius + 3, (4, 7, 12), -1, lineType=cv2.LINE_AA),
+            0.34,
+        )
+        cv2.circle(frame, (x, y), radius + 2, (248, 249, 252), -1, lineType=cv2.LINE_AA)
+        cv2.circle(frame, (x, y), radius, color, -1, lineType=cv2.LINE_AA)
+        cv2.circle(frame, (x, y), max(1, radius // 4), (255, 255, 255), -1, lineType=cv2.LINE_AA)
+        return
+
+    size = max(18, int(34 * scale))
+    origin = np.array([x, y])
+    points = np.array([
+        [x, y], [x + int(size * 0.15), y + int(size * 0.83)],
+        [x + int(size * 0.34), y + int(size * 0.61)],
+        [x + int(size * 0.53), y + size],
+        [x + int(size * 0.72), y + int(size * 0.90)],
+        [x + int(size * 0.53), y + int(size * 0.54)],
+        [x + int(size * 0.83), y + int(size * 0.51)],
+    ], dtype=np.int32)
+    shadow = points + np.array([max(2, int(3 * scale)), max(2, int(4 * scale))])
+    blend_shape(frame, lambda target: cv2.fillPoly(target, [shadow], (3, 5, 9), lineType=cv2.LINE_AA), 0.42)
+
+    if style == "dark":
+        outer, inner_color = (252, 252, 252), (20, 23, 29)
+    elif style == "accent":
+        outer, inner_color = (252, 252, 252), color
+    else:
+        outer, inner_color = (15, 18, 23), (250, 250, 250)
+
+    cv2.fillPoly(frame, [points], outer, lineType=cv2.LINE_AA)
+    inner = ((points - origin) * 0.78 + np.array([x + 2, y + 2])).astype(np.int32)
+    cv2.fillPoly(frame, [inner], inner_color, lineType=cv2.LINE_AA)
+
+
+def active_subtitle(subtitles: list[dict], time_s: float) -> dict | None:
+    for item in subtitles:
+        if float(item.get("start", 0)) <= time_s <= float(item.get("end", 0)):
+            return item
+    return None
+
+
+def draw_subtitle(frame: np.ndarray, subtitle: dict, font_size: int) -> np.ndarray:
+    text = str(subtitle.get("text", "")).strip()
+    if not text:
+        return frame
+    rgba = cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
+    image = Image.fromarray(rgba)
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font_path = Path("C:/Windows/Fonts/malgunbd.ttf")
+    if not font_path.exists():
+        font_path = Path("C:/Windows/Fonts/malgun.ttf")
+    try:
+        font = ImageFont.truetype(str(font_path), font_size)
+    except OSError:
+        font = ImageFont.load_default()
+    bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center", spacing=8, stroke_width=1)
+    text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    pad_x, pad_y = 32, 18
+    left = (image.width - text_w) // 2 - pad_x
+    top = image.height - text_h - 76 - pad_y * 2
+    right = left + text_w + pad_x * 2
+    bottom = top + text_h + pad_y * 2
+    draw.rounded_rectangle((left, top, right, bottom), radius=18, fill=(6, 10, 18, 205))
+    draw.multiline_text(
+        ((image.width - text_w) // 2, top + pad_y - bbox[1]), text,
+        font=font, fill=(255, 255, 255, 255), align="center", spacing=8,
+        stroke_width=1, stroke_fill=(0, 0, 0, 170),
+    )
+    image = Image.alpha_composite(image, overlay)
+    return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGBA2BGR)
+
+
+def render(project_dir: Path) -> Path:
+    manifest = read_json(project_dir / "project.json", {})
+    edit = read_json(project_dir / "edit.json", {})
+    screen_path = project_dir / manifest.get("media", {}).get("screen", "media/screen.mkv")
+    pointer_samples = read_json(project_dir / "events" / "pointer.json", [])
+    clicks = read_json(project_dir / "events" / "clicks.json", [])
+
+    cap = cv2.VideoCapture(str(screen_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open source video: {screen_path}")
+    # Desktop capture can miss frames under load. OpenCV then reports the
+    # effective/average source rate (for example 16 fps), while the project
+    # still targets a stable 30 fps deliverable. Sample the source at its
+    # effective rate and duplicate frames as needed for a constant-rate export.
+    source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    output_fps = float(manifest.get("capture", {}).get("fps", 30.0) or 30.0)
+    output_fps = max(1.0, min(120.0, output_fps))
+    source_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    source_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    media_duration = frame_count / source_fps if frame_count > 0 else float(manifest["capture"]["duration"])
+    duration = min(media_duration, float(manifest.get("capture", {}).get("duration", media_duration)))
+
+    trim_start = max(0.0, min(duration, float(edit.get("trimStart", 0))))
+    trim_end = max(trim_start + 0.04, min(duration, float(edit.get("trimEnd", duration))))
+    intervals = subtract_cuts(trim_start, trim_end, list(edit.get("cuts", [])))
+    if not intervals:
+        raise RuntimeError("All footage has been cut.")
+    output_duration = sum(end - start for start, end in intervals)
+
+    output_w = int(edit.get("outputWidth", 1920))
+    output_h = int(edit.get("outputHeight", 1080))
+    output_w -= output_w % 2
+    output_h -= output_h % 2
+    padding = max(0.0, min(0.25, float(edit.get("padding", 0.075))))
+    available_w = max(2, int(output_w * (1.0 - 2.0 * padding)))
+    available_h = max(2, int(output_h * (1.0 - 2.0 * padding)))
+    available_w -= available_w % 2
+    available_h -= available_h % 2
+    video_fit = str(edit.get("videoFit", "contain"))
+    if video_fit == "cover":
+        viewport_w, viewport_h = available_w, available_h
+    else:
+        contain = min(available_w / source_w, available_h / source_h)
+        viewport_w = max(2, int(source_w * contain))
+        viewport_h = max(2, int(source_h * contain))
+    viewport_w -= viewport_w % 2
+    viewport_h -= viewport_h % 2
+    viewport_x = (output_w - viewport_w) // 2
+    viewport_y = (output_h - viewport_h) // 2
+
+    if video_fit == "cover":
+        viewport_aspect = viewport_w / viewport_h
+        source_aspect = source_w / source_h
+        if source_aspect > viewport_aspect:
+            base_crop_h = float(source_h)
+            base_crop_w = base_crop_h * viewport_aspect
+        else:
+            base_crop_w = float(source_w)
+            base_crop_h = base_crop_w / viewport_aspect
+    else:
+        base_crop_w = float(source_w)
+        base_crop_h = float(source_h)
+
+    background = gradient_background(
+        output_w, output_h, str(edit.get("backgroundA", "#111827")), str(edit.get("backgroundB", "#4f46e5"))
+    )
+    radius = int(edit.get("cornerRadius", 28))
+    mask = rounded_mask(viewport_w, viewport_h, radius)
+    shadow_blur = max(0, int(edit.get("shadowBlur", 42)))
+    shadow_opacity = max(0.0, min(0.9, float(edit.get("shadowOpacity", 0.42))))
+    shadow_mask = np.zeros((output_h, output_w), dtype=np.uint8)
+    shadow_mask[viewport_y:viewport_y + viewport_h, viewport_x:viewport_x + viewport_w] = mask
+    if shadow_blur > 0:
+        shadow_mask = cv2.GaussianBlur(shadow_mask, (0, 0), sigmaX=shadow_blur / 2.8, sigmaY=shadow_blur / 2.8)
+    shadow_alpha = shadow_mask.astype(np.float32)[:, :, None] / 255.0 * shadow_opacity
+    background = (background.astype(np.float32) * (1.0 - shadow_alpha)).astype(np.uint8)
+
+    pointer_times, pointer_positions = prepare_pointer(pointer_samples)
+    zoom_level = max(1.05, min(2.2, float(edit.get("zoomLevel", 1.38))))
+    zoom_in_duration = max(0.1, min(1.5, float(edit.get("zoomInDuration", 0.42))))
+    zoom_hold_duration = max(0.2, min(4.0, float(edit.get("zoomHoldDuration", 1.15))))
+    zoom_out_duration = max(0.1, min(2.0, float(edit.get("zoomOutDuration", 0.55))))
+    segments = list(edit.get("zooms", []))
+    if not segments and bool(edit.get("autoZoom", True)):
+        segments = generate_zoom_segments(
+            clicks,
+            duration,
+            zoom_level,
+            zoom_in_duration,
+            zoom_hold_duration,
+            zoom_out_duration,
+        )
+    click_times = [float(item["t"]) for item in clicks]
+    cursor_scale = float(edit.get("cursorScale", 1.15))
+    cursor_style = str(edit.get("cursorStyle", "clean"))
+    cursor_color = str(edit.get("cursorColor", "#7c6df2"))
+    click_style = str(edit.get("clickStyle", "ripple"))
+    click_color = str(edit.get("clickColor", "#78d8ff"))
+    click_size = float(edit.get("clickSize", 1.0))
+    subtitles = list(edit.get("subtitles", []))
+    font_size = max(22, min(72, int(edit.get("subtitleSize", 42))))
+
+    exports = project_dir / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    output_path = exports / f"FocusCapture_{datetime.now():%Y%m%d_%H%M%S}.mp4"
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{output_w}x{output_h}",
+        "-r", f"{output_fps:.6f}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "medium",
+        "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
+    ]
+    encoder = subprocess.Popen(command, stdin=subprocess.PIPE)
+    if encoder.stdin is None:
+        raise RuntimeError("Could not open encoder pipe")
+
+    output_frames = max(1, int(math.floor(output_duration * output_fps)))
+    last_source_frame = -2
+    try:
+        for output_index in range(output_frames):
+            output_time = output_index / output_fps
+            source_time = source_time_at(output_time, intervals)
+            source_index = min(frame_count - 1, max(0, int(round(source_time * source_fps))))
+            if source_index != last_source_frame + 1:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, source_index)
+            ok, frame = cap.read()
+            if not ok:
+                break
+            last_source_frame = source_index
+
+            center_x, center_y, zoom = camera_at(
+                source_time,
+                segments,
+                source_w,
+                source_h,
+                zoom_in_duration,
+                zoom_out_duration,
+            )
+            crop_w = base_crop_w / zoom
+            crop_h = base_crop_h / zoom
+            left = max(0.0, min(source_w - crop_w, center_x - crop_w / 2.0))
+            top = max(0.0, min(source_h - crop_h, center_y - crop_h / 2.0))
+            right = min(source_w, left + crop_w)
+            bottom = min(source_h, top + crop_h)
+            crop = frame[int(top):max(int(top) + 1, int(bottom)), int(left):max(int(left) + 1, int(right))]
+            screen = cv2.resize(crop, (viewport_w, viewport_h), interpolation=cv2.INTER_LINEAR)
+
+            pointer = pointer_at(pointer_times, pointer_positions, source_time)
+            px = int((pointer[0] - left) / max(1.0, crop_w) * viewport_w)
+            py = int((pointer[1] - top) / max(1.0, crop_h) * viewport_h)
+            click_index = bisect.bisect_right(click_times, source_time) - 1
+            if click_index >= 0:
+                click_event = clicks[click_index]
+                click_age = source_time - click_times[click_index]
+                click_x = int((float(click_event.get("x", pointer[0])) - left) / max(1.0, crop_w) * viewport_w)
+                click_y = int((float(click_event.get("y", pointer[1])) - top) / max(1.0, crop_h) * viewport_h)
+                draw_click_effect(screen, click_x, click_y, click_age, click_style, click_color, click_size)
+            draw_cursor(screen, px, py, cursor_scale, cursor_style, cursor_color)
+
+            canvas = background.copy()
+            destination = canvas[viewport_y:viewport_y + viewport_h, viewport_x:viewport_x + viewport_w]
+            alpha = mask.astype(np.float32)[:, :, None] / 255.0
+            destination[:] = (screen.astype(np.float32) * alpha + destination.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
+            subtitle = active_subtitle(subtitles, source_time)
+            if subtitle:
+                canvas = draw_subtitle(canvas, subtitle, font_size)
+            encoder.stdin.write(canvas.tobytes())
+    finally:
+        cap.release()
+        encoder.stdin.close()
+    return_code = encoder.wait()
+    if return_code != 0:
+        raise RuntimeError(f"FFmpeg encoder exited with code {return_code}")
+    return output_path
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("Usage: render_project.py PROJECT_DIR", file=sys.stderr)
+        return 2
+    try:
+        output = render(Path(sys.argv[1]).resolve())
+        print(str(output))
+        return 0
+    except Exception as error:  # surfaced verbatim in the Tauri UI
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

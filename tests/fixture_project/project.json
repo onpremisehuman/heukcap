@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "media": { "screen": "media/screen.mp4" },
+  "capture": { "originX": 0, "originY": 0, "width": 1280, "height": 720, "fps": 30, "duration": 4.0 },
+  "events": { "pointer": "events/pointer.json", "clicks": "events/clicks.json" }
+}

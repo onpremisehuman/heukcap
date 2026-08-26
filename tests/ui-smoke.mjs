@@ -1,0 +1,47 @@
+import { chromium } from "@playwright/test";
+import path from "node:path";
+
+const baseUrl = process.argv[2] || "http://127.0.0.1:1420";
+const browser = await chromium.launch({ channel: "msedge", headless: true });
+const results = [];
+
+for (const target of [
+  { name: "desktop", width: 1440, height: 940 },
+  { name: "compact", width: 1120, height: 760 },
+]) {
+  const page = await browser.newPage({ viewport: { width: target.width, height: target.height } });
+  const consoleErrors = [];
+  const failedRequests = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("requestfailed", (request) => failedRequests.push(`${request.url()} ${request.failure()?.errorText}`));
+  await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await page.getByLabel("출력 화면").selectOption("vertical");
+  await page.getByRole("button", { name: "화면 채우기" }).click();
+  await page.getByRole("button", { name: /움직임/ }).click();
+  await page.getByRole("button", { name: /컬러 포인터/ }).click();
+  await page.getByRole("button", { name: /스파크/ }).click();
+  await page.getByLabel("진입 속도").fill("0.75");
+  const motionScreenshot = path.resolve(`tests/ui-${target.name}-motion.png`);
+  await page.screenshot({ path: motionScreenshot, fullPage: true });
+  await page.getByRole("button", { name: /자막/ }).click();
+  await page.getByRole("button", { name: /컷/ }).click();
+  await page.getByRole("button", { name: /스타일/ }).click();
+  const metrics = await page.evaluate(() => ({
+    title: document.title,
+    bodyWidth: document.body.scrollWidth,
+    viewportWidth: window.innerWidth,
+    bodyHeight: document.body.scrollHeight,
+    viewportHeight: window.innerHeight,
+    selectedCanvas: document.querySelector("select")?.value,
+    stageAspect: getComputedStyle(document.querySelector(".stage")).aspectRatio,
+  }));
+  const screenshot = path.resolve(`tests/ui-${target.name}.png`);
+  await page.screenshot({ path: screenshot, fullPage: true });
+  results.push({ target, metrics, consoleErrors, failedRequests, screenshot, motionScreenshot });
+  await page.close();
+}
+
+await browser.close();
+console.log(JSON.stringify(results, null, 2));

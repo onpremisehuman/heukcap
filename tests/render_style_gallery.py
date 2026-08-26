@@ -30,7 +30,7 @@ def label(frame: np.ndarray, xy: tuple[int, int], text: str, size: int, color=(2
 def main() -> None:
     width, height = 1440, 900
     frame = gradient_background(width, height, "#090d18", "#24234d")
-    label(frame, (70, 46), "Focus Capture · 모션 스타일 시안", 38, bold=True)
+    label(frame, (70, 46), "흙캡 · 모션 스타일 시안", 38, bold=True)
     label(frame, (72, 98), "클릭은 실제 클릭 좌표에 남고, 커서는 별도로 부드럽게 움직입니다.", 19, color=(164, 173, 194))
 
     click_styles = [

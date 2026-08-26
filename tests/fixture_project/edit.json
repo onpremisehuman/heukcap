@@ -23,7 +23,7 @@
   "trimStart": 0.2,
   "trimEnd": 3.8,
   "cuts": [{ "start": 2.15, "end": 2.55 }],
-  "subtitles": [{ "start": 0.4, "end": 2.0, "text": "Focus Capture 테스트 자막" }],
+  "subtitles": [{ "start": 0.4, "end": 2.0, "text": "흙캡 테스트 자막" }],
   "subtitleSize": 36,
   "zooms": []
 }

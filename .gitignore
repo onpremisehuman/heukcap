@@ -25,6 +25,7 @@ __pycache__/
 tests/*.png
 tests/*.jpg
 tests/*.jpeg
+tests/*.heukcap
 tests/fixture_project/exports/
 tests/fixture_project/contact-sheet.png
 

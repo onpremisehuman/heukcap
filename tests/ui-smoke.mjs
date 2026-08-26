@@ -17,6 +17,9 @@ for (const target of [
   });
   page.on("requestfailed", (request) => failedRequests.push(`${request.url()} ${request.failure()?.errorText}`));
   await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await page.getByRole("button", { name: "녹화 대상 선택" }).click();
+  await page.getByRole("button", { name: "선택 영역" }).click();
+  await page.getByRole("button", { name: "녹화 대상 선택" }).click();
   await page.getByLabel("출력 화면").selectOption("vertical");
   await page.getByRole("button", { name: "화면 채우기" }).click();
   await page.getByRole("button", { name: /움직임/ }).click();
@@ -26,7 +29,7 @@ for (const target of [
   const motionScreenshot = path.resolve(`tests/ui-${target.name}-motion.png`);
   await page.screenshot({ path: motionScreenshot, fullPage: true });
   await page.getByRole("button", { name: /자막/ }).click();
-  await page.getByRole("button", { name: /컷/ }).click();
+  await page.getByRole("button", { name: /시퀀스/ }).click();
   await page.getByRole("button", { name: /스타일/ }).click();
   const metrics = await page.evaluate(() => ({
     title: document.title,
@@ -36,6 +39,9 @@ for (const target of [
     viewportHeight: window.innerHeight,
     selectedCanvas: document.querySelector("select")?.value,
     stageAspect: getComputedStyle(document.querySelector(".stage")).aspectRatio,
+    appName: document.querySelector(".brand-block strong")?.textContent,
+    overflowX: document.body.scrollWidth > window.innerWidth,
+    overflowY: document.body.scrollHeight > window.innerHeight,
   }));
   const screenshot = path.resolve(`tests/ui-${target.name}.png`);
   await page.screenshot({ path: screenshot, fullPage: true });
@@ -45,3 +51,8 @@ for (const target of [
 
 await browser.close();
 console.log(JSON.stringify(results, null, 2));
+for (const result of results) {
+  if (result.consoleErrors.length || result.failedRequests.length) throw new Error(`${result.target.name}: console/network error`);
+  if (result.metrics.overflowX || result.metrics.overflowY) throw new Error(`${result.target.name}: viewport overflow`);
+  if (result.metrics.appName !== "흙캡" || !result.metrics.title.startsWith("흙캡")) throw new Error(`${result.target.name}: product name mismatch`);
+}

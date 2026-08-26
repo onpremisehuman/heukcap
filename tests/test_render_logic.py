@@ -11,7 +11,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from render_project import camera_at, draw_click_effect, draw_cursor, generate_zoom_segments  # noqa: E402
+from render_project import (  # noqa: E402
+    camera_at,
+    draw_click_effect,
+    draw_cursor,
+    generate_zoom_segments,
+    sequence_intervals,
+)
 
 
 class RenderLogicTests(unittest.TestCase):
@@ -41,6 +47,15 @@ class RenderLogicTests(unittest.TestCase):
             frame = blank.copy()
             draw_cursor(frame, 150, 100, 1.1, style, "#9bea24")
             self.assertGreater(int(frame.sum()), 0, style)
+
+    def test_sequence_order_is_used_for_rendering(self):
+        edit = {
+            "clips": [
+                {"id": "b", "sourceStart": 5.0, "sourceEnd": 7.5},
+                {"id": "a", "sourceStart": 1.0, "sourceEnd": 3.0},
+            ]
+        }
+        self.assertEqual(sequence_intervals(edit, 10.0), [(5.0, 7.5), (1.0, 3.0)])
 
 
 if __name__ == "__main__":

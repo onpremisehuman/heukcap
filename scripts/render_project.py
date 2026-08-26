@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a Focus Capture project without modifying its source recording."""
+"""Render a 흙캡 project without modifying its source recording."""
 
 from __future__ import annotations
 
@@ -67,6 +67,21 @@ def source_time_at(output_time: float, intervals: list[tuple[float, float]]) -> 
             return start + remaining
         remaining -= length
     return intervals[-1][1] - 1e-4
+
+
+def sequence_intervals(edit: dict, duration: float) -> list[tuple[float, float]]:
+    clips = list(edit.get("clips", []))
+    if clips:
+        intervals: list[tuple[float, float]] = []
+        for clip in clips:
+            start = max(0.0, min(duration, float(clip.get("sourceStart", 0.0))))
+            end = max(start, min(duration, float(clip.get("sourceEnd", duration))))
+            if end - start > 0.02:
+                intervals.append((start, end))
+        return intervals
+    trim_start = max(0.0, min(duration, float(edit.get("trimStart", 0))))
+    trim_end = max(trim_start + 0.04, min(duration, float(edit.get("trimEnd", duration))))
+    return subtract_cuts(trim_start, trim_end, list(edit.get("cuts", [])))
 
 
 def prepare_pointer(samples: list[dict]) -> tuple[np.ndarray, np.ndarray]:
@@ -390,9 +405,9 @@ def draw_subtitle(frame: np.ndarray, subtitle: dict, font_size: int) -> np.ndarr
     return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGBA2BGR)
 
 
-def render(project_dir: Path) -> Path:
+def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     manifest = read_json(project_dir / "project.json", {})
-    edit = read_json(project_dir / "edit.json", {})
+    edit = read_json(edit_path or project_dir / "edit.json", {})
     screen_path = project_dir / manifest.get("media", {}).get("screen", "media/screen.mkv")
     pointer_samples = read_json(project_dir / "events" / "pointer.json", [])
     clicks = read_json(project_dir / "events" / "clicks.json", [])
@@ -413,9 +428,7 @@ def render(project_dir: Path) -> Path:
     media_duration = frame_count / source_fps if frame_count > 0 else float(manifest["capture"]["duration"])
     duration = min(media_duration, float(manifest.get("capture", {}).get("duration", media_duration)))
 
-    trim_start = max(0.0, min(duration, float(edit.get("trimStart", 0))))
-    trim_end = max(trim_start + 0.04, min(duration, float(edit.get("trimEnd", duration))))
-    intervals = subtract_cuts(trim_start, trim_end, list(edit.get("cuts", [])))
+    intervals = sequence_intervals(edit, duration)
     if not intervals:
         raise RuntimeError("All footage has been cut.")
     output_duration = sum(end - start for start, end in intervals)
@@ -495,7 +508,7 @@ def render(project_dir: Path) -> Path:
 
     exports = project_dir / "exports"
     exports.mkdir(parents=True, exist_ok=True)
-    output_path = exports / f"FocusCapture_{datetime.now():%Y%m%d_%H%M%S}.mp4"
+    output_path = exports / f"HeukCap_{datetime.now():%Y%m%d_%H%M%S}.mp4"
     command = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{output_w}x{output_h}",
@@ -553,7 +566,7 @@ def render(project_dir: Path) -> Path:
             destination = canvas[viewport_y:viewport_y + viewport_h, viewport_x:viewport_x + viewport_w]
             alpha = mask.astype(np.float32)[:, :, None] / 255.0
             destination[:] = (screen.astype(np.float32) * alpha + destination.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
-            subtitle = active_subtitle(subtitles, source_time)
+            subtitle = active_subtitle(subtitles, output_time)
             if subtitle:
                 canvas = draw_subtitle(canvas, subtitle, font_size)
             encoder.stdin.write(canvas.tobytes())
@@ -567,11 +580,12 @@ def render(project_dir: Path) -> Path:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("Usage: render_project.py PROJECT_DIR", file=sys.stderr)
+    if len(sys.argv) not in (2, 3):
+        print("Usage: render_project.py PROJECT_DIR [EDIT_JSON]", file=sys.stderr)
         return 2
     try:
-        output = render(Path(sys.argv[1]).resolve())
+        edit_path = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None
+        output = render(Path(sys.argv[1]).resolve(), edit_path)
         print(str(output))
         return 0
     except Exception as error:  # surfaced verbatim in the Tauri UI

@@ -173,6 +173,15 @@ function App() {
     catch (error) { setStatus(String(error)); }
   }
 
+  async function waitForRecordingActive() {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 200));
+      const next = await invoke<RecordingStatus>("recording_status");
+      if (next.active) return;
+    }
+    throw new Error("녹화 장치가 10초 안에 시작되지 않았습니다.");
+  }
+
   async function startRecording() {
     if (project && dirty && !window.confirm("현재 프로젝트에 저장하지 않은 변경이 있습니다. 새 녹화를 시작할까요? 자동 복구본과 원본은 남습니다.")) return;
     if (!recordingProjectName.trim()) {
@@ -192,7 +201,8 @@ function App() {
     if (countdownTokenRef.current !== token) return;
     setCountdown(null); setPhase("starting"); setStatus("녹화 장치를 여는 중…");
     try {
-      await invoke("start_recording", { target, projectName: recordingProjectName.trim() }); setPhase("recording"); setElapsed(0);
+      const startRequest = invoke("start_recording", { target, projectName: recordingProjectName.trim() });
+      await Promise.race([startRequest, waitForRecordingActive()]); setPhase("recording"); setElapsed(0);
       setStatus(`녹화 중 · ${captureLabel(captureMode)} · 원본 MKV 저장 중 · F9로 종료`);
       await new Promise((resolve) => window.setTimeout(resolve, 280)); await getCurrentWindow().minimize();
     } catch (error) { setPhase("idle"); setStatus(String(error)); }

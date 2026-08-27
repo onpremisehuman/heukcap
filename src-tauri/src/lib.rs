@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::Manager;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -152,40 +152,19 @@ fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
 }
 
 fn show_recording_indicator(app: &tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("recording-indicator") {
-        window.show().map_err(|error| error.to_string())?;
-        return Ok(());
-    }
-    let (desktop_x, desktop_y, desktop_width, _) = capture_bounds();
-    let window = WebviewWindowBuilder::new(
-        app,
-        "recording-indicator",
-        WebviewUrl::App("index.html?recordingIndicator=1".into()),
-    )
-    .title("흙캡 녹화 중")
-    .inner_size(238.0, 56.0)
-    .position(
-        (desktop_x + desktop_width - 258) as f64,
-        (desktop_y + 20) as f64,
-    )
-    .resizable(false)
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .focused(false)
-    .shadow(true)
-    .build()
-    .map_err(|error| format!("녹화 표시창을 열지 못했습니다: {error}"))?;
+    let window = app
+        .get_webview_window("recording-indicator")
+        .ok_or_else(|| "녹화 표시창이 준비되지 않았습니다.".to_string())?;
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         let _ = unsafe { SetWindowDisplayAffinity(HWND(hwnd.0), WDA_EXCLUDEFROMCAPTURE) };
     }
-    Ok(())
+    window.show().map_err(|error| error.to_string())
 }
 
 fn close_recording_indicator(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("recording-indicator") {
-        let _ = window.destroy();
+        let _ = window.hide();
     }
 }
 
@@ -1064,6 +1043,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecorderState::default())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(indicator) = window
+                    .app_handle()
+                    .get_webview_window("recording-indicator")
+                {
+                    let _ = indicator.destroy();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_capture_windows,
             open_region_selector,

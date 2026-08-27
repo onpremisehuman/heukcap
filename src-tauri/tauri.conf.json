@@ -12,12 +12,30 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "흙캡",
         "width": 1440,
         "height": 940,
         "minWidth": 1120,
         "minHeight": 760,
         "center": true
+      },
+      {
+        "label": "recording-indicator",
+        "url": "index.html?recordingIndicator=1",
+        "title": "흙캡 녹화 중",
+        "width": 238,
+        "height": 56,
+        "x": 20,
+        "y": 20,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "contentProtected": true,
+        "focus": false,
+        "visible": false,
+        "shadow": true
       }
     ],
     "security": {

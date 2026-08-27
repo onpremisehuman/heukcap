@@ -16,7 +16,9 @@ from render_project import (  # noqa: E402
     camera_at,
     draw_click_effect,
     draw_cursor,
+    draw_subtitle,
     generate_zoom_segments,
+    parse_subtitle_runs,
     sequence_intervals,
     write_render_progress,
 )
@@ -73,6 +75,30 @@ class RenderLogicTests(unittest.TestCase):
             payload = __import__("json").loads(progress_path.read_text(encoding="utf-8"))
             self.assertEqual(payload["percent"], 100.0)
             self.assertEqual(payload["output"], "result.mp4")
+
+    def test_every_subtitle_style_draws_and_emphasis_markers_are_removed(self):
+        self.assertEqual(
+            parse_subtitle_runs("기본 **강조** 문구"),
+            [("기본 ", False), ("강조", True), (" 문구", False)],
+        )
+        blank = np.zeros((540, 960, 3), dtype=np.uint8)
+        fingerprints = set()
+        for style in ("outline", "box", "highlight", "youtube", "lowerThird", "bubble"):
+            edit = {
+                "subtitleStyle": style,
+                "subtitlePosition": "center" if style == "youtube" else "bottom",
+                "subtitleSize": 42,
+                "subtitleColor": "#ffffff" if style != "bubble" else "#102033",
+                "subtitleAccentColor": "#cef26d",
+                "subtitleBackgroundColor": "#ffffff" if style == "bubble" else "#102033",
+                "subtitleBackgroundOpacity": 0.92,
+                "subtitleOutlineColor": "#000000",
+                "subtitleOutlineWidth": 0 if style in ("lowerThird", "bubble") else 2,
+            }
+            frame = draw_subtitle(blank.copy(), {"text": "기본 **강조** 문구"}, edit)
+            self.assertGreater(int(frame.sum()), 0, style)
+            fingerprints.add(int(frame.sum()))
+        self.assertEqual(len(fingerprints), 6)
 
 
 if __name__ == "__main__":

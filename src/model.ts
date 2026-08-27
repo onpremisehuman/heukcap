@@ -5,6 +5,8 @@ export type CanvasPreset = "source" | "wide" | "vertical" | "square" | "classic"
 export type VideoFit = "contain" | "cover";
 export type CursorStyle = "clean" | "dark" | "accent" | "dot";
 export type ClickStyle = "ripple" | "glow" | "dot" | "spark" | "none";
+export type SubtitleStyle = "outline" | "box" | "highlight" | "youtube" | "lowerThird" | "bubble";
+export type SubtitlePosition = "top" | "center" | "bottom";
 export type CaptureMode = "full" | "region" | "window";
 
 export type PointerSample = { t: number; x: number; y: number; visible: boolean };
@@ -95,6 +97,14 @@ export type EditState = {
   clips: Clip[];
   subtitles: Subtitle[];
   subtitleSize: number;
+  subtitleStyle: SubtitleStyle;
+  subtitlePosition: SubtitlePosition;
+  subtitleColor: string;
+  subtitleAccentColor: string;
+  subtitleBackgroundColor: string;
+  subtitleBackgroundOpacity: number;
+  subtitleOutlineColor: string;
+  subtitleOutlineWidth: number;
   zooms: never[];
 };
 
@@ -126,6 +136,14 @@ export const initialEdit: EditState = {
   clips: [],
   subtitles: [],
   subtitleSize: 42,
+  subtitleStyle: "box",
+  subtitlePosition: "bottom",
+  subtitleColor: "#ffffff",
+  subtitleAccentColor: "#cef26d",
+  subtitleBackgroundColor: "#102033",
+  subtitleBackgroundOpacity: 0.8,
+  subtitleOutlineColor: "#000000",
+  subtitleOutlineWidth: 1,
   zooms: [],
 };
 

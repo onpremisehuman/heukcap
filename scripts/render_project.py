@@ -7,6 +7,7 @@ import bisect
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -55,6 +56,11 @@ def color_bgr(value: str) -> np.ndarray:
 def color_tuple(value: str) -> tuple[int, int, int]:
     color = color_bgr(value)
     return int(color[0]), int(color[1]), int(color[2])
+
+
+def color_rgba(value: str, alpha: int = 255) -> tuple[int, int, int, int]:
+    blue, green, red = color_tuple(value)
+    return red, green, blue, max(0, min(255, alpha))
 
 
 def smoothstep(value: float) -> float:
@@ -394,10 +400,23 @@ def active_subtitle(subtitles: list[dict], time_s: float) -> dict | None:
     return None
 
 
-def draw_subtitle(frame: np.ndarray, subtitle: dict, font_size: int) -> np.ndarray:
+def parse_subtitle_runs(text: str) -> list[tuple[str, bool]]:
+    return [
+        (part[2:-2], True) if part.startswith("**") and part.endswith("**") else (part, False)
+        for part in re.split(r"(\*\*.+?\*\*)", text)
+        if part
+    ]
+
+
+def draw_subtitle(frame: np.ndarray, subtitle: dict, edit: dict) -> np.ndarray:
     text = str(subtitle.get("text", "")).strip()
     if not text:
         return frame
+    style = str(edit.get("subtitleStyle", "box"))
+    position = str(edit.get("subtitlePosition", "bottom"))
+    font_size = max(22, min(86, int(edit.get("subtitleSize", 42))))
+    if style == "youtube":
+        font_size = min(96, int(font_size * 1.16))
     rgba = cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
     image = Image.fromarray(rgba)
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
@@ -409,19 +428,77 @@ def draw_subtitle(frame: np.ndarray, subtitle: dict, font_size: int) -> np.ndarr
         font = ImageFont.truetype(str(font_path), font_size)
     except OSError:
         font = ImageFont.load_default()
-    bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center", spacing=8, stroke_width=1)
-    text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    pad_x, pad_y = 32, 18
-    left = (image.width - text_w) // 2 - pad_x
-    top = image.height - text_h - 76 - pad_y * 2
-    right = left + text_w + pad_x * 2
-    bottom = top + text_h + pad_y * 2
-    draw.rounded_rectangle((left, top, right, bottom), radius=18, fill=(6, 10, 18, 205))
-    draw.multiline_text(
-        ((image.width - text_w) // 2, top + pad_y - bbox[1]), text,
-        font=font, fill=(255, 255, 255, 255), align="center", spacing=8,
-        stroke_width=1, stroke_fill=(0, 0, 0, 170),
-    )
+
+    outline_width = max(0, min(8, int(edit.get("subtitleOutlineWidth", 1))))
+    text_color = color_rgba(str(edit.get("subtitleColor", "#ffffff")))
+    accent_color = color_rgba(str(edit.get("subtitleAccentColor", "#cef26d")))
+    outline_color = color_rgba(str(edit.get("subtitleOutlineColor", "#000000")))
+    background_alpha = int(max(0.0, min(1.0, float(edit.get("subtitleBackgroundOpacity", 0.8)))) * 255)
+    background_color = color_rgba(str(edit.get("subtitleBackgroundColor", "#102033")), background_alpha)
+
+    lines = text.splitlines() or [text]
+    runs = [parse_subtitle_runs(line) for line in lines]
+    line_widths = [sum(float(draw.textlength(part, font=font)) for part, _ in line) for line in runs]
+    reference_bbox = draw.textbbox((0, 0), "가Ag", font=font, stroke_width=outline_width)
+    line_height = max(1, reference_bbox[3] - reference_bbox[1])
+    line_spacing = max(6, int(font_size * 0.2))
+    text_width = max(1, int(max(line_widths, default=1)))
+    text_height = line_height * len(lines) + line_spacing * max(0, len(lines) - 1)
+    pad_x = max(18, int(font_size * (0.82 if style == "lowerThird" else 0.7)))
+    pad_y = max(10, int(font_size * 0.34))
+    box_width = min(image.width - 40, text_width + pad_x * 2)
+    box_height = text_height + pad_y * 2
+
+    if style in ("lowerThird", "bubble"):
+        left = int(image.width * (0.05 if style == "lowerThird" else 0.08))
+    else:
+        left = (image.width - box_width) // 2
+    if style == "lowerThird":
+        box_width = min(int(image.width * 0.72), max(box_width, int(image.width * 0.42)))
+    right = min(image.width - 20, left + box_width)
+    box_width = right - left
+    if position == "top":
+        top = int(image.height * 0.07)
+    elif position == "center":
+        top = (image.height - box_height) // 2
+    else:
+        top = image.height - box_height - int(image.height * 0.07)
+    bottom = top + box_height
+
+    if style in ("box", "highlight", "lowerThird", "bubble") and background_alpha > 0:
+        radius = max(6, int(font_size * (0.58 if style == "bubble" else 0.38)))
+        draw.rounded_rectangle((left, top, right, bottom), radius=radius, fill=background_color)
+        if style == "bubble":
+            tail = max(8, int(font_size * 0.28))
+            tail_left = left + pad_x
+            draw.polygon(
+                [(tail_left, bottom - 2), (tail_left + tail * 2, bottom - 2), (tail_left + tail, bottom + tail)],
+                fill=background_color,
+            )
+    if style == "lowerThird":
+        accent_width = max(5, int(font_size * 0.14))
+        draw.rounded_rectangle((left, top, left + accent_width, bottom), radius=accent_width // 2, fill=accent_color)
+    if style == "highlight":
+        line_size = max(4, int(font_size * 0.12))
+        draw.rounded_rectangle((left + pad_x // 2, bottom - line_size, right - pad_x // 2, bottom), radius=line_size // 2, fill=accent_color)
+
+    y = top + pad_y - reference_bbox[1]
+    for line_runs, line_width in zip(runs, line_widths):
+        if style in ("lowerThird", "bubble"):
+            x = left + pad_x
+        else:
+            x = left + (box_width - line_width) / 2
+        for part, emphasized in line_runs:
+            draw.text(
+                (x, y),
+                part,
+                font=font,
+                fill=accent_color if emphasized else text_color,
+                stroke_width=outline_width,
+                stroke_fill=outline_color,
+            )
+            x += float(draw.textlength(part, font=font))
+        y += line_height + line_spacing
     image = Image.alpha_composite(image, overlay)
     return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGBA2BGR)
 
@@ -527,7 +604,6 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     click_color = str(edit.get("clickColor", "#78d8ff"))
     click_size = float(edit.get("clickSize", 1.0))
     subtitles = list(edit.get("subtitles", []))
-    font_size = max(22, min(72, int(edit.get("subtitleSize", 42))))
 
     exports = project_dir / "exports"
     exports.mkdir(parents=True, exist_ok=True)
@@ -596,7 +672,7 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
             destination[:] = (screen.astype(np.float32) * alpha + destination.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
             subtitle = active_subtitle(subtitles, output_time)
             if subtitle:
-                canvas = draw_subtitle(canvas, subtitle, font_size)
+                canvas = draw_subtitle(canvas, subtitle, edit)
             encoder.stdin.write(canvas.tobytes())
             written_frames = output_index + 1
             if written_frames % progress_interval == 0 or written_frames == output_frames:

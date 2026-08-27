@@ -62,12 +62,23 @@ await page.getByRole("button", { name: "열기" }).click();
 await page.waitForTimeout(250);
 
 await page.getByRole("button", { name: "T 자막" }).click();
+if (await page.locator(".subtitle-presets .preset-option").count() !== 6) throw new Error("six subtitle presets are not visible");
 await page.getByRole("button", { name: /에 자막 추가/ }).click();
 const newCaption = page.getByLabel("자막 내용").last();
 if (!await newCaption.evaluate((element) => element === document.activeElement)) throw new Error("new caption did not receive focus");
-await newCaption.fill("바로 입력되는 자막");
+await newCaption.fill("바로 입력되는 **자막**");
 await page.getByText("바로 입력되는 자막", { exact: true }).first().waitFor();
 if (!await page.locator(".preview-subtitle").isVisible()) throw new Error("caption preview is not visible");
+if (await page.locator(".preview-subtitle .subtitle-accent").textContent() !== "자막") throw new Error("emphasized subtitle text is not styled separately");
+for (const [label, style] of [["기본 외곽선", "outline"], ["둥근 박스", "box"], ["강조형", "highlight"], ["유튜브형", "youtube"], ["하단바형", "lowerThird"], ["말풍선형", "bubble"]]) {
+  await page.getByRole("button", { name: label, exact: true }).click();
+  if (!await page.locator(".preview-subtitle").evaluate((element, className) => element.classList.contains(className), style)) throw new Error(`${label} preset did not apply`);
+}
+await page.getByRole("button", { name: "강조형", exact: true }).click();
+await page.locator(".subtitle-position").getByRole("button", { name: "위", exact: true }).click();
+if (!await page.locator(".preview-subtitle").evaluate((element) => element.classList.contains("top"))) throw new Error("subtitle position did not change");
+const captionStyleScreenshot = path.resolve("tests/caption-style-smoke.png");
+await page.screenshot({ path: captionStyleScreenshot, fullPage: true });
 
 await page.getByRole("button", { name: /시퀀스/ }).click();
 const durationBefore = await page.locator(".sequence-clip .clip-duration").first().textContent();
@@ -93,5 +104,5 @@ await page.getByRole("button", { name: "MP4 내보내기" }).waitFor({ state: "v
 const screenshot = path.resolve("tests/editor-interaction-smoke.png");
 await page.screenshot({ path: screenshot, fullPage: true });
 await browser.close();
-console.log(JSON.stringify({ durationBefore, durationAfter, progressDuringRender, consoleErrors, failedRequests, screenshot, progressScreenshot }, null, 2));
+console.log(JSON.stringify({ durationBefore, durationAfter, progressDuringRender, consoleErrors, failedRequests, screenshot, progressScreenshot, captionStyleScreenshot }, null, 2));
 if (consoleErrors.length || failedRequests.length) throw new Error("console/network error");

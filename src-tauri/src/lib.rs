@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::Manager;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -30,8 +30,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorInfo, GetCursorPos, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, CURSORINFO, CURSOR_SHOWING,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, SetWindowDisplayAffinity, CURSORINFO,
+    CURSOR_SHOWING, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WDA_EXCLUDEFROMCAPTURE,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +125,7 @@ pub struct SaveProjectRequest {
 
 struct RecordingSession {
     project_dir: PathBuf,
+    project_name: String,
     capture_mode: String,
     child: Child,
     started: Instant,
@@ -147,6 +149,44 @@ fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     command
+}
+
+fn show_recording_indicator(app: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("recording-indicator") {
+        window.show().map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    let (desktop_x, desktop_y, desktop_width, _) = capture_bounds();
+    let window = WebviewWindowBuilder::new(
+        app,
+        "recording-indicator",
+        WebviewUrl::App("index.html?recordingIndicator=1".into()),
+    )
+    .title("흙캡 녹화 중")
+    .inner_size(238.0, 56.0)
+    .position(
+        (desktop_x + desktop_width - 258) as f64,
+        (desktop_y + 20) as f64,
+    )
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .shadow(true)
+    .build()
+    .map_err(|error| format!("녹화 표시창을 열지 못했습니다: {error}"))?;
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        let _ = unsafe { SetWindowDisplayAffinity(HWND(hwnd.0), WDA_EXCLUDEFROMCAPTURE) };
+    }
+    Ok(())
+}
+
+fn close_recording_indicator(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("recording-indicator") {
+        let _ = window.destroy();
+    }
 }
 
 fn default_project_root() -> Result<PathBuf, String> {
@@ -376,6 +416,7 @@ fn spawn_tracker(
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
+                close_recording_indicator(&app);
             }
             previous_f9 = f9;
             thread::sleep(Duration::from_millis(8));
@@ -410,6 +451,7 @@ fn start_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, RecorderState>,
     target: Option<CaptureTarget>,
+    project_name: Option<String>,
 ) -> Result<StartResult, String> {
     let mut guard = state
         .0
@@ -422,6 +464,10 @@ fn start_recording(
     let project_root = default_project_root()?;
     fs::create_dir_all(&project_root).map_err(|e| e.to_string())?;
     let project_dir = project_root.join(Local::now().format("%Y%m%d_%H%M%S").to_string());
+    let project_name = project_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("흙캡 녹화 {}", Local::now().format("%m-%d %H:%M")));
     fs::create_dir_all(project_dir.join("media")).map_err(|e| e.to_string())?;
     fs::create_dir_all(project_dir.join("events")).map_err(|e| e.to_string())?;
     let raw_path = project_dir.join("media").join("screen.mkv");
@@ -513,7 +559,7 @@ fn start_recording(
     let running = Arc::new(AtomicBool::new(true));
     let stop_requested = Arc::new(AtomicBool::new(false));
     let tracker = spawn_tracker(
-        app,
+        app.clone(),
         started,
         origin_x,
         origin_y,
@@ -528,6 +574,7 @@ fn start_recording(
 
     *guard = Some(RecordingSession {
         project_dir: project_dir.clone(),
+        project_name,
         capture_mode: capture_mode.clone(),
         child,
         started,
@@ -542,6 +589,10 @@ fn start_recording(
         ffmpeg_stdin,
         tracker: Some(tracker),
     });
+    drop(guard);
+    if let Err(error) = show_recording_indicator(&app) {
+        eprintln!("{error}");
+    }
 
     Ok(StartResult {
         project_dir: project_dir.to_string_lossy().to_string(),
@@ -577,7 +628,39 @@ fn recording_status(state: tauri::State<'_, RecorderState>) -> RecordingStatus {
 }
 
 #[tauri::command]
-fn stop_recording(state: tauri::State<'_, RecorderState>) -> Result<StopResult, String> {
+fn request_stop_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecorderState>,
+) -> Result<(), String> {
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "녹화 상태 잠금 오류".to_string())?;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "녹화 중이 아닙니다.".to_string())?;
+    session.stop_requested.store(true, Ordering::Relaxed);
+    if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
+        if let Some(mut stdin) = stdin_guard.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+    }
+    drop(guard);
+    close_recording_indicator(&app);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecorderState>,
+) -> Result<StopResult, String> {
     let mut session = {
         let mut guard = state
             .0
@@ -587,6 +670,7 @@ fn stop_recording(state: tauri::State<'_, RecorderState>) -> Result<StopResult, 
             .take()
             .ok_or_else(|| "녹화 중이 아닙니다.".to_string())?
     };
+    close_recording_indicator(&app);
     let duration = session.started.elapsed().as_secs_f64();
     session.running.store(false, Ordering::Relaxed);
     if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
@@ -640,7 +724,7 @@ fn stop_recording(state: tauri::State<'_, RecorderState>) -> Result<StopResult, 
     let now = Local::now();
     let manifest = json!({
         "schemaVersion": 1,
-        "name": format!("새 흙캡 녹화 {}", now.format("%m-%d %H:%M")),
+        "name": session.project_name,
         "createdAt": now.to_rfc3339(),
         "updatedAt": now.to_rfc3339(),
         "media": { "screen": "media/screen.mp4", "recovery": "media/screen.mkv" },
@@ -985,6 +1069,7 @@ pub fn run() {
             open_region_selector,
             start_recording,
             recording_status,
+            request_stop_recording,
             stop_recording,
             list_projects,
             load_project,

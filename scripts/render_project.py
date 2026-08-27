@@ -353,9 +353,9 @@ def draw_cursor(
     blend_shape(frame, lambda target: cv2.fillPoly(target, [shadow], (3, 5, 9), lineType=cv2.LINE_AA), 0.42)
 
     if style == "dark":
-        outer, inner_color = (252, 252, 252), (20, 23, 29)
+        outer, inner_color = (133, 77, 36), (252, 252, 252)
     elif style == "accent":
-        outer, inner_color = (252, 252, 252), color
+        outer, inner_color = color, (51, 32, 16)
     else:
         outer, inner_color = (15, 18, 23), (250, 250, 250)
 

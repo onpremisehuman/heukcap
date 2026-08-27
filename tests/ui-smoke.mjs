@@ -23,7 +23,7 @@ for (const target of [
   await page.getByLabel("출력 화면").selectOption("vertical");
   await page.getByRole("button", { name: "화면 채우기" }).click();
   await page.getByRole("button", { name: /움직임/ }).click();
-  await page.getByRole("button", { name: /컬러 포인터/ }).click();
+  await page.getByRole("button", { name: /라임 포인트/ }).click();
   await page.getByRole("button", { name: /스파크/ }).click();
   await page.getByLabel("진입 속도").fill("0.75");
   const motionScreenshot = path.resolve(`tests/ui-${target.name}-motion.png`);

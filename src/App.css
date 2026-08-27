@@ -58,6 +58,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .capture-picker-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 13px; }
 .capture-picker-head b { font-size: 15px; }
 .capture-picker-head span { color: var(--muted); font-size: 11px; }
+.capture-name { display: grid; gap: 5px; margin-bottom: 12px; color: var(--muted); font-size: 11px; font-weight: 700; }
+.capture-name input { width: 100%; padding: 10px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: #fff; font-size: 13px; font-weight: 700; }
 .capture-mode-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
 .capture-mode-grid button { display: grid; place-items: center; min-height: 68px; padding: 8px 4px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); background: var(--page); cursor: pointer; }
 .capture-mode-grid button i { font-style: normal; font-size: 21px; line-height: 25px; }
@@ -83,11 +85,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .preview-media { position: relative; width: 100%; height: 100%; overflow: hidden; background: #0c1420; transition: border-radius .15s ease, box-shadow .15s ease; }
 .preview-camera { position: relative; width: 100%; height: 100%; transition: transform .08s linear, transform-origin .08s linear; will-change: transform; }
 .preview-camera video { display: block; width: 100%; height: 100%; background: #0c1420; }
-.preview-cursor { position: absolute; z-index: 4; display: grid; place-items: center; width: 1em; height: 1em; font-weight: 900; line-height: 1; pointer-events: none; filter: drop-shadow(0 2px 1px rgba(0,0,0,.75)); }
-.preview-cursor.clean { color: #fff !important; -webkit-text-stroke: 1.5px #102033; }
-.preview-cursor.dark { color: #102033 !important; -webkit-text-stroke: 1.5px #fff; }
-.preview-cursor.accent { -webkit-text-stroke: 1.5px #fff; }
-.preview-cursor.dot { border: 2px solid #fff; border-radius: 50%; font-size: .54em !important; box-shadow: 0 0 0 2px #102033, 0 0 14px currentColor; }
+.preview-cursor { position: absolute; z-index: 4; display: grid; place-items: start; width: 1em; height: 1.25em; line-height: 1; pointer-events: none; filter: drop-shadow(0 2px 1px rgba(0,0,0,.65)); }
+.cursor-glyph { display: block; width: 1em; height: 1.25em; overflow: visible; }
+.cursor-glyph path { stroke-width: 2.2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.clean .cursor-glyph path { fill: #fff; stroke: #102033; }
+.dark .cursor-glyph path { fill: #fff; stroke: #244d85; }
+.accent .cursor-glyph path { fill: #102033; stroke: currentColor; stroke-width: 2.3; }
+.cursor-dot-glyph { display: block; width: .72em; height: .72em; border: 2px solid #fff; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 2px #102033, 0 0 14px currentColor; }
 .preview-click { position: absolute; z-index: 3; border: 3px solid currentColor; border-radius: 50%; pointer-events: none; }
 .preview-click.glow { border-width: 8px; box-shadow: 0 0 22px currentColor, inset 0 0 17px currentColor; }
 .preview-click.dot { border: 0; background: currentColor; box-shadow: 0 0 0 8px #ffffff99, 0 0 20px currentColor; }
@@ -140,11 +144,8 @@ input[type="range"] { width: 100%; accent-color: var(--blue); }
 .preset-option:hover { border-color: var(--ice); color: var(--ink); }
 .preset-option.active { border-color: var(--blue); color: var(--ink); background: var(--soft); box-shadow: inset 0 -4px 0 var(--lime); }
 .preset-option i, .preset-option span { display: block; }
-.preset-option i { height: 29px; font-style: normal; font-size: 23px; line-height: 28px; }
+.preset-option i { display: grid; place-items: center; height: 29px; font-style: normal; font-size: 23px; line-height: 28px; }
 .preset-option span { margin-top: 3px; font-size: 10px; }
-.cursor-swatch.clean { color: white; text-shadow: 1px 1px 0 #102033, -1px -1px 0 #102033; }
-.cursor-swatch.dark { color: #102033; text-shadow: 1px 1px 0 white, -1px -1px 0 white; }
-.cursor-swatch.accent { text-shadow: 1px 1px 0 white, -1px -1px 0 white; }
 .cursor-swatch.dot, .click-swatch { text-shadow: 0 0 9px currentColor; }
 .click-swatch.none { color: #8292a7 !important; text-shadow: none; }
 .single-color { display: flex; align-items: center; justify-content: space-between; margin: -7px 0 17px; color: var(--muted); font-size: 11px; }
@@ -191,6 +192,13 @@ input[type="range"] { width: 100%; accent-color: var(--blue); }
 .countdown-card h2 { margin: 8px 0; font-size: 22px; }
 .countdown-card p { margin: 0 0 18px; color: var(--muted); font-size: 12px; }
 .countdown-card button { padding: 9px 25px; border: 1px solid var(--line); border-radius: 8px; background: var(--page); cursor: pointer; }
+.recording-indicator { width: 100%; height: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 9px 8px 13px; border: 1px solid #ffffff24; border-radius: 13px; color: #fff; background: #102033; box-shadow: 0 10px 32px rgba(16, 32, 51, .38); cursor: move; user-select: none; }
+.recording-indicator .recording-live { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 800; white-space: nowrap; }
+.recording-indicator .recording-live i { width: 9px; height: 9px; border-radius: 50%; background: #ff4d45; box-shadow: 0 0 0 4px #ff4d4529; animation: recording-pulse 1.3s ease-out infinite; }
+.recording-indicator > b { flex: 1; font-size: 13px; font-variant-numeric: tabular-nums; text-align: center; }
+.recording-indicator button { padding: 8px 11px; border: 0; border-radius: 8px; color: #102033; background: var(--lime); font-size: 11px; font-weight: 800; cursor: pointer; }
+.recording-indicator button:disabled { opacity: .6; cursor: default; }
+@keyframes recording-pulse { 0% { box-shadow: 0 0 0 0 #ff4d4560; } 75%, 100% { box-shadow: 0 0 0 7px #ff4d4500; } }
 .library-modal { width: min(900px, 92vw); max-height: 82vh; overflow: auto; padding: 23px; border-radius: 17px; background: #fff; box-shadow: 0 30px 90px rgba(16, 32, 51, .32); }
 .library-modal header { display: flex; justify-content: space-between; align-items: start; margin-bottom: 20px; }
 .library-modal header span, .exit-modal > span { color: var(--blue); font-size: 10px; font-weight: 800; letter-spacing: .14em; }

@@ -2,13 +2,14 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": ["main"],
+  "windows": ["main", "recording-indicator"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
     "core:window:allow-unminimize",
     "core:window:allow-show",
     "core:window:allow-set-focus",
+    "core:window:allow-start-dragging",
     "core:window:allow-close",
     "core:window:allow-destroy",
     "opener:default"

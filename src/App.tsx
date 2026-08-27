@@ -8,7 +8,7 @@ import {
   type ClickEvent, type ClickStyle, type Clip, type CursorStyle, type EditState,
   type LoadedProject, type PointerSample, type ProjectInfo, type ProjectSummary,
   clipsFromLegacy, eventSequenceTimes, formatTime, id, initialEdit, locateSequenceTime,
-  pointerAt, presetSize, previewZoom, sequenceDuration, sourceCanvasSize,
+  pointerAt, presetSize, previewZoom, sequenceDuration, smoothPointerSamples, sourceCanvasSize,
 } from "./model";
 
 type RecordingStatus = { active: boolean; stopRequested: boolean; elapsed: number };
@@ -38,7 +38,7 @@ function hydrateProject(loaded: LoadedProject): HydratedProject {
   const edit: EditState = {
     ...initialEdit, ...canvas, ...loaded.edit,
     trimEnd: loaded.edit.trimEnd || loaded.project.duration,
-    cuts: loaded.edit.cuts ?? [], subtitles: loaded.edit.subtitles ?? [], zooms: [],
+    cuts: loaded.edit.cuts ?? [], subtitles: (loaded.edit.subtitles ?? []).map((subtitle, index) => ({ ...subtitle, id: subtitle.id || id(`subtitle-${index}`) })), zooms: [],
     clips: clipsFromLegacy(loaded.edit, loaded.project.duration),
   };
   return { loaded, edit };
@@ -46,6 +46,7 @@ function hydrateProject(loaded: LoadedProject): HydratedProject {
 
 function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const playbackFrameRef = useRef<number | null>(null);
   const stoppingRef = useRef(false);
   const countdownTokenRef = useRef(0);
   const playbackClipIndexRef = useRef(0);
@@ -105,7 +106,7 @@ function App() {
 
   function applyHydrated({ loaded, edit: nextEdit }: HydratedProject, forceDirty?: boolean) {
     setProject(loaded.project); setProjectName(loaded.name || "새 흙캡 프로젝트");
-    setPackagePath(loaded.packagePath || ""); setPointers(loaded.pointers || []); setClickEvents(loaded.clickEvents || []);
+    setPackagePath(loaded.packagePath || ""); setPointers(smoothPointerSamples(loaded.pointers || [])); setClickEvents(loaded.clickEvents || []);
     setEdit(nextEdit); setCurrentTime(0); playbackClipIndexRef.current = 0; setSelectedClipId(nextEdit.clips[0]?.id || "");
     const isDirty = forceDirty ?? (!loaded.saved || loaded.recoveredAutosave);
     setDirty(isDirty);
@@ -125,6 +126,9 @@ function App() {
   }
 
   useEffect(() => { void refreshLibrary(); }, []);
+  useEffect(() => () => {
+    if (playbackFrameRef.current !== null) cancelAnimationFrame(playbackFrameRef.current);
+  }, []);
   useEffect(() => {
     if (!project || !dirty || !isTauri()) return;
     const timer = window.setTimeout(async () => {
@@ -240,7 +244,7 @@ function App() {
       playbackClipIndexRef.current = location.index; video.currentTime = location.sourceTime; await video.play();
     } else video.pause();
   }
-  function onVideoTimeUpdate() {
+  function syncPlaybackFrame() {
     const video = videoRef.current, clip = clips[playbackClipIndexRef.current]; if (!video || !clip) return;
     const before = clips.slice(0, playbackClipIndexRef.current).reduce((sum, item) => sum + item.sourceEnd - item.sourceStart, 0);
     if (video.currentTime >= clip.sourceEnd - 0.025) {
@@ -250,6 +254,20 @@ function App() {
       return;
     }
     setCurrentTime(before + Math.max(0, video.currentTime - clip.sourceStart));
+  }
+  function stopPlaybackTicker() {
+    if (playbackFrameRef.current !== null) cancelAnimationFrame(playbackFrameRef.current);
+    playbackFrameRef.current = null;
+  }
+  function startPlaybackTicker() {
+    stopPlaybackTicker();
+    const tick = () => {
+      const video = videoRef.current;
+      if (!video || video.paused || video.ended) { playbackFrameRef.current = null; return; }
+      syncPlaybackFrame();
+      playbackFrameRef.current = requestAnimationFrame(tick);
+    };
+    playbackFrameRef.current = requestAnimationFrame(tick);
   }
 
   function splitClip() {
@@ -329,7 +347,7 @@ function App() {
         <nav className="toolrail" aria-label="편집 도구"><button className={activePanel === "style" ? "active" : ""} onClick={() => setActivePanel("style")}><b>◇</b><span>스타일</span></button><button className={activePanel === "motion" ? "active" : ""} onClick={() => setActivePanel("motion")}><b>⌁</b><span>움직임</span></button><button className={activePanel === "caption" ? "active" : ""} onClick={() => setActivePanel("caption")}><b>T</b><span>자막</span></button><button className={activePanel === "cut" ? "active" : ""} onClick={() => setActivePanel("cut")}><b>✂</b><span>시퀀스</span></button></nav>
         <section className="stage-column">
           <div className="stage" style={previewStyle}>
-            {mediaUrl ? <div className="preview-media" style={{ transform: `scale(${zoomPreview.zoom})`, transformOrigin: `${focusPoint.left}% ${focusPoint.top}%` }}><video ref={videoRef} src={mediaUrl} onTimeUpdate={onVideoTimeUpdate} style={{ borderRadius: edit.cornerRadius, boxShadow: `0 ${Math.round(edit.shadowBlur / 2)}px ${edit.shadowBlur}px rgba(16,32,51,${edit.shadowOpacity})`, objectFit: edit.videoFit }} />{pointerPoint && currentPointer?.visible !== false && <span className={`preview-cursor ${edit.cursorStyle}`} style={{ left: `${pointerPoint.left}%`, top: `${pointerPoint.top}%`, color: edit.cursorColor, fontSize: `${28 * edit.cursorScale}px`, transform: `translate(-8%, -8%) scale(${1 / zoomPreview.zoom})` }}>{edit.cursorStyle === "dot" ? "●" : "↖"}</span>}{clickPoint && edit.clickStyle !== "none" && <span className={`preview-click ${edit.clickStyle}`} style={{ left: `${clickPoint.left}%`, top: `${clickPoint.top}%`, color: edit.clickColor, opacity: 1 - clickProgress, width: `${(24 + clickProgress * 58) * edit.clickSize}px`, height: `${(24 + clickProgress * 58) * edit.clickSize}px`, transform: `translate(-50%, -50%) scale(${1 / zoomPreview.zoom})` }} />}</div> : <div className="empty-stage"><div className="cursor-demo">↖</div><h2>원본부터 안전하게 녹화합니다.</h2><p>커서와 클릭은 별도 데이터로 기록되어 편집 화면과 결과물에 다시 합성됩니다.</p><button onClick={() => setCapturePickerOpen(true)}>녹화 대상 고르기</button></div>}
+            {mediaUrl ? <div className="preview-media" style={{ borderRadius: edit.cornerRadius, boxShadow: `0 ${Math.round(edit.shadowBlur / 2)}px ${edit.shadowBlur}px rgba(16,32,51,${edit.shadowOpacity})` }}><div className="preview-camera" style={{ transform: `scale(${zoomPreview.zoom})`, transformOrigin: `${focusPoint.left}% ${focusPoint.top}%` }}><video ref={videoRef} src={mediaUrl} onPlay={startPlaybackTicker} onPause={() => { stopPlaybackTicker(); syncPlaybackFrame(); }} onSeeked={syncPlaybackFrame} style={{ objectFit: edit.videoFit }} />{pointerPoint && currentPointer?.visible !== false && <span className={`preview-cursor ${edit.cursorStyle}`} style={{ left: `${pointerPoint.left}%`, top: `${pointerPoint.top}%`, color: edit.cursorColor, fontSize: `${28 * edit.cursorScale}px`, transform: `translate(-8%, -8%) scale(${1 / zoomPreview.zoom})` }}>{edit.cursorStyle === "dot" ? "●" : "↖"}</span>}{clickPoint && edit.clickStyle !== "none" && <span className={`preview-click ${edit.clickStyle}`} style={{ left: `${clickPoint.left}%`, top: `${clickPoint.top}%`, color: edit.clickColor, opacity: 1 - clickProgress, width: `${(24 + clickProgress * 58) * edit.clickSize}px`, height: `${(24 + clickProgress * 58) * edit.clickSize}px`, transform: `translate(-50%, -50%) scale(${1 / zoomPreview.zoom})` }} />}</div></div> : <div className="empty-stage"><div className="cursor-demo">↖</div><h2>원본부터 안전하게 녹화합니다.</h2><p>커서와 클릭은 별도 데이터로 기록되어 편집 화면과 결과물에 다시 합성됩니다.</p><button onClick={() => setCapturePickerOpen(true)}>녹화 대상 고르기</button></div>}
           </div>
           <div className="stage-meta"><span>{project ? `${project.width}×${project.height} 원본 → ${edit.outputWidth}×${edit.outputHeight}` : `${captureLabel(captureMode)} · 30fps`}</span><span className="status-dot" /><p>{status}</p>{project && <button onClick={() => void reveal(project.projectDir)}>원본 위치</button>}{packagePath && <button onClick={() => void reveal(packagePath)}>.heukcap 보기</button>}{lastOutput && <button onClick={() => void reveal(lastOutput)}>MP4 보기</button>}</div>
         </section>

@@ -240,6 +240,26 @@ export function pointerAt(samples: PointerSample[], time: number): PointerSample
   };
 }
 
+export function smoothPointerSamples(samples: PointerSample[]) {
+  if (samples.length < 2) return samples;
+  const result: PointerSample[] = [{ ...samples[0] }];
+  let x = samples[0].x;
+  let y = samples[0].y;
+  for (let index = 1; index < samples.length; index += 1) {
+    const previous = samples[index - 1];
+    const sample = samples[index];
+    const dt = Math.max(0.001, Math.min(0.05, sample.t - previous.t));
+    const distance = Math.hypot(sample.x - previous.x, sample.y - previous.y);
+    const speed = distance / dt;
+    const cutoff = 7 + Math.min(21, speed / 180);
+    const amount = 1 - Math.exp(-2 * Math.PI * cutoff * dt);
+    x += (sample.x - x) * amount;
+    y += (sample.y - y) * amount;
+    result.push({ ...sample, x, y });
+  }
+  return result;
+}
+
 function smoothstep(value: number) {
   const safe = Math.max(0, Math.min(1, value));
   return safe * safe * (3 - 2 * safe);

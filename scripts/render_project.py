@@ -91,15 +91,13 @@ def prepare_pointer(samples: list[dict]) -> tuple[np.ndarray, np.ndarray]:
     raw = np.array([[float(item["x"]), float(item["y"])] for item in samples], dtype=np.float64)
     smooth = np.empty_like(raw)
     smooth[0] = raw[0]
-    velocity = np.zeros(2, dtype=np.float64)
     for index in range(1, len(raw)):
-        dt = max(1e-4, min(0.05, times[index] - times[index - 1]))
-        # Critically damped cursor spring. Constants are original to this project.
-        stiffness = 95.0
-        damping = 19.5
-        acceleration = stiffness * (raw[index] - smooth[index - 1]) - damping * velocity
-        velocity += acceleration * dt
-        smooth[index] = smooth[index - 1] + velocity * dt
+        dt = max(0.001, min(0.05, times[index] - times[index - 1]))
+        distance = float(np.linalg.norm(raw[index] - raw[index - 1]))
+        speed = distance / dt
+        cutoff = 7.0 + min(21.0, speed / 180.0)
+        amount = 1.0 - math.exp(-2.0 * math.pi * cutoff * dt)
+        smooth[index] = smooth[index - 1] + (raw[index] - smooth[index - 1]) * amount
     return times, smooth
 
 

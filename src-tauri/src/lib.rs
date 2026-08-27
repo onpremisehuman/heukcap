@@ -2,6 +2,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    ffi::OsStr,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -14,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::Manager;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 use windows::core::BOOL;
@@ -138,6 +142,13 @@ struct RecordingSession {
 #[derive(Default)]
 struct RecorderState(Mutex<Option<RecordingSession>>);
 
+fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
+}
+
 fn default_project_root() -> Result<PathBuf, String> {
     let profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -160,7 +171,7 @@ fn project_roots() -> Result<Vec<PathBuf>, String> {
 }
 
 fn find_ffmpeg() -> Result<String, String> {
-    let status = Command::new("ffmpeg")
+    let status = hidden_command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -254,7 +265,7 @@ fn open_region_selector() -> Result<Value, String> {
     let preview_dir = std::env::temp_dir().join("heukcap");
     fs::create_dir_all(&preview_dir).map_err(|error| error.to_string())?;
     let preview_path = preview_dir.join("region-preview.png");
-    let output = Command::new(find_ffmpeg()?)
+    let output = hidden_command(find_ffmpeg()?)
         .args([
             "-y",
             "-hide_banner",
@@ -454,7 +465,7 @@ fn start_recording(
     width -= width.rem_euclid(2);
     height -= height.rem_euclid(2);
 
-    let mut command = Command::new(ffmpeg);
+    let mut command = hidden_command(ffmpeg);
     command.args([
         "-y",
         "-hide_banner",
@@ -615,7 +626,7 @@ fn stop_recording(state: tauri::State<'_, RecorderState>) -> Result<StopResult, 
 
     let raw_path = session.project_dir.join("media").join("screen.mkv");
     let preview_path = session.project_dir.join("media").join("screen.mp4");
-    let remux = Command::new("ffmpeg")
+    let remux = hidden_command("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(&raw_path)
         .args(["-c", "copy", "-movflags", "+faststart"])
@@ -911,7 +922,7 @@ fn save_project(app: tauri::AppHandle, request: SaveProjectRequest) -> Result<St
     )
     .map_err(|error| error.to_string())?;
 
-    let output = Command::new("python")
+    let output = hidden_command("python")
         .arg(package_script(&app)?)
         .arg("pack")
         .arg(&project_dir)
@@ -934,7 +945,7 @@ fn render_project(app: tauri::AppHandle, request: RenderRequest) -> Result<Strin
         serde_json::to_vec_pretty(&request.edit).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    let output = Command::new("python")
+    let output = hidden_command("python")
         .arg(renderer_script(&app)?)
         .arg(&project_dir)
         .arg(&render_edit)
@@ -956,7 +967,7 @@ fn render_project(app: tauri::AppHandle, request: RenderRequest) -> Result<Strin
 
 #[tauri::command]
 fn reveal_path(path: String) -> Result<(), String> {
-    Command::new("explorer")
+    hidden_command("explorer")
         .arg("/select,")
         .arg(path)
         .spawn()

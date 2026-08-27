@@ -80,8 +80,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .stage-column { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 21px 28px 8px; background: var(--soft); }
 .stage { position: relative; flex: 1; align-self: center; display: grid; place-items: center; min-height: 210px; max-height: calc(100vh - 392px); overflow: hidden; border: 1px solid rgba(55, 112, 191, .12); border-radius: 12px; box-shadow: 0 18px 40px rgba(36, 77, 133, .14); transition: width .2s ease, aspect-ratio .2s ease, padding .18s ease, background .18s ease; }
-.preview-media { position: relative; width: 100%; height: 100%; overflow: hidden; transition: transform .12s ease-out, transform-origin .12s ease-out; }
-.preview-media video { display: block; width: 100%; height: 100%; background: #0c1420; transition: border-radius .15s ease, box-shadow .15s ease; }
+.preview-media { position: relative; width: 100%; height: 100%; overflow: hidden; background: #0c1420; transition: border-radius .15s ease, box-shadow .15s ease; }
+.preview-camera { position: relative; width: 100%; height: 100%; transition: transform .08s linear, transform-origin .08s linear; will-change: transform; }
+.preview-camera video { display: block; width: 100%; height: 100%; background: #0c1420; }
 .preview-cursor { position: absolute; z-index: 4; display: grid; place-items: center; width: 1em; height: 1em; font-weight: 900; line-height: 1; pointer-events: none; filter: drop-shadow(0 2px 1px rgba(0,0,0,.75)); }
 .preview-cursor.clean { color: #fff !important; -webkit-text-stroke: 1.5px #102033; }
 .preview-cursor.dark { color: #102033 !important; -webkit-text-stroke: 1.5px #fff; }

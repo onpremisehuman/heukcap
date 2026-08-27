@@ -94,6 +94,8 @@ if (durationBefore === durationAfter) throw new Error("dragging the clip handle 
 
 await page.getByRole("button", { name: "MP4 내보내기" }).click();
 await page.getByRole("progressbar", { name: "영상 렌더링 진행률" }).waitFor();
+if (!await page.getByRole("button", { name: "녹화 시작" }).isDisabled()) throw new Error("recording was not blocked during render");
+if (!await page.getByRole("button", { name: "보관함" }).isDisabled()) throw new Error("project switching was not blocked during render");
 await page.waitForFunction(() => Number(document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow") || 0) > 0);
 const progressDuringRender = await page.getByRole("progressbar").getAttribute("aria-valuenow");
 const progressScreenshot = path.resolve("tests/render-progress-smoke.png");

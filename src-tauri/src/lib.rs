@@ -1,4 +1,5 @@
 use chrono::Local;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -6,23 +7,31 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tauri::Manager;
 
 #[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+#[cfg(windows)]
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_F9, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -35,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WDA_EXCLUDEFROMCAPTURE,
 };
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PointerSample {
     t: f64,
@@ -45,7 +54,7 @@ struct PointerSample {
     visible: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClickEvent {
     t: f64,
@@ -82,9 +91,21 @@ pub struct StopResult {
 #[serde(rename_all = "camelCase")]
 pub struct RecordingStatus {
     active: bool,
+    verified: bool,
     stop_requested: bool,
     elapsed: f64,
+    segments: usize,
+    bytes_written: u64,
+    health: String,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryResult {
+    recovered: usize,
+    pending: usize,
+    failed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,10 +149,15 @@ pub struct SaveProjectRequest {
 struct RecordingSession {
     project_dir: PathBuf,
     segment_dir: PathBuf,
+    progress_path: PathBuf,
     project_name: String,
     capture_mode: String,
     child: Child,
+    _job: RecordingJob,
     started: Instant,
+    last_progress_at: Instant,
+    last_progress_seconds: f64,
+    verified: bool,
     width: i32,
     height: i32,
     origin_x: i32,
@@ -147,7 +173,56 @@ struct RecordingSession {
 }
 
 #[derive(Default)]
-struct RecorderState(Mutex<Option<RecordingSession>>);
+struct RecorderState(Arc<Mutex<Option<RecordingSession>>>);
+
+#[derive(Default)]
+struct RenderState(AtomicBool);
+
+#[cfg(windows)]
+struct RecordingJob(HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for RecordingJob {}
+
+#[cfg(windows)]
+impl RecordingJob {
+    fn attach(child: &Child) -> Result<Self, String> {
+        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+            .map_err(|error| format!("녹화 보호 작업을 만들지 못했습니다: {error}"))?;
+        let job = Self(handle);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .map_err(|error| format!("녹화 보호 규칙을 설정하지 못했습니다: {error}"))?;
+            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))
+                .map_err(|error| format!("녹화 프로세스를 보호하지 못했습니다: {error}"))?;
+        }
+        Ok(job)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RecordingJob {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(not(windows))]
+struct RecordingJob;
+
+#[cfg(not(windows))]
+impl RecordingJob {
+    fn attach(_child: &Child) -> Result<Self, String> {
+        Ok(Self)
+    }
+}
 
 fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
     let mut command = Command::new(program);
@@ -192,6 +267,136 @@ fn legacy_project_root() -> Result<PathBuf, String> {
 
 fn project_roots() -> Result<Vec<PathBuf>, String> {
     Ok(vec![default_project_root()?, legacy_project_root()?])
+}
+
+const RECORDING_STARTUP_GRACE: Duration = Duration::from_secs(10);
+const RECORDING_STALL_LIMIT: Duration = Duration::from_secs(6);
+const RECORDING_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const RECOVERY_STABILITY_DELAY: Duration = Duration::from_secs(3);
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("checkpoint.json");
+    path.with_file_name(format!("{name}.{suffix}"))
+}
+
+fn write_json_checkpoint<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temporary = sibling_with_suffix(path, "tmp");
+    let previous = sibling_with_suffix(path, "prev");
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    let mut file = fs::File::create(&temporary).map_err(|error| error.to_string())?;
+    file.write_all(&bytes).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
+
+    if path.exists() {
+        let _ = fs::remove_file(&previous);
+        fs::rename(path, &previous).map_err(|error| error.to_string())?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        if previous.exists() && !path.exists() {
+            let _ = fs::rename(&previous, path);
+        }
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn read_json_checkpoint<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    [path.to_path_buf(), sibling_with_suffix(path, "prev")]
+        .into_iter()
+        .find_map(|candidate| {
+            fs::read(candidate)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        })
+}
+
+fn parse_ffmpeg_time(value: &str) -> Option<f64> {
+    let mut parts = value.trim().split(':');
+    let hours = parts.next()?.parse::<f64>().ok()?;
+    let minutes = parts.next()?.parse::<f64>().ok()?;
+    let seconds = parts.next()?.parse::<f64>().ok()?;
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+fn parse_ffmpeg_progress(contents: &str) -> Option<f64> {
+    contents
+        .lines()
+        .rev()
+        .find_map(|line| {
+            line.strip_prefix("out_time_us=")
+                .or_else(|| line.strip_prefix("out_time_ms="))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .map(|value| value / 1_000_000.0)
+        })
+        .or_else(|| {
+            contents
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("out_time=").and_then(parse_ffmpeg_time))
+        })
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn read_ffmpeg_progress(path: &Path) -> Option<f64> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| parse_ffmpeg_progress(&contents))
+}
+
+fn recording_segment_metrics(segment_dir: &Path) -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(segment_dir) else {
+        return (0, 0);
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(OsStr::to_str) == Some("mkv"))
+        .filter_map(|path| fs::metadata(path).ok())
+        .fold((0, 0), |(count, bytes), metadata| {
+            (count + 1, bytes.saturating_add(metadata.len()))
+        })
+}
+
+fn recording_is_stalled(
+    started_ago: Duration,
+    verified: bool,
+    last_progress_ago: Duration,
+) -> bool {
+    if verified {
+        last_progress_ago >= RECORDING_STALL_LIMIT
+    } else {
+        started_ago >= RECORDING_STARTUP_GRACE
+    }
+}
+
+fn wait_for_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<(ExitStatus, bool), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, false)),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                child
+                    .kill()
+                    .map_err(|error| format!("녹화기 강제 종료 실패: {error}"))?;
+                return child
+                    .wait()
+                    .map(|status| (status, true))
+                    .map_err(|error| format!("녹화기 종료 확인 실패: {error}"));
+            }
+            Err(error) => return Err(format!("녹화기 종료 상태 확인 실패: {error}")),
+        }
+    }
 }
 
 fn find_ffmpeg() -> Result<String, String> {
@@ -298,6 +503,31 @@ fn consolidate_recording_segments(
     }
 }
 
+fn remux_recording(raw_path: &Path, preview_path: &Path, log_path: &Path) -> Result<(), String> {
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|error| error.to_string())?;
+    let status = hidden_command("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(raw_path)
+        .args(["-c", "copy", "-movflags", "+faststart"])
+        .arg(preview_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .status()
+        .map_err(|error| format!("미리보기 MP4 생성 실패: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "미리보기 MP4 생성에 실패했습니다. 원본 MKV는 {}에 남아 있습니다.",
+            raw_path.display()
+        ))
+    }
+}
+
 #[cfg(windows)]
 fn capture_bounds() -> (i32, i32, i32, i32) {
     unsafe {
@@ -363,7 +593,7 @@ fn list_capture_windows() -> Result<Vec<CaptureWindow>, String> {
             EnumWindows(Some(collect_window), LPARAM(&mut result as *mut _ as isize))
                 .map_err(|error| error.to_string())?;
         }
-        result.sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
+        result.sort_by_key(|window| window.title.to_lowercase());
         result.dedup_by(|left, right| left.handle == right.handle);
         Ok(result)
     }
@@ -414,11 +644,29 @@ fn open_region_selector() -> Result<Value, String> {
     }))
 }
 
+fn checkpoint_recording_events(
+    events_dir: &Path,
+    pointer: &Arc<Mutex<Vec<PointerSample>>>,
+    clicks: &Arc<Mutex<Vec<ClickEvent>>>,
+) -> Result<(), String> {
+    let pointer_snapshot = pointer
+        .lock()
+        .map_err(|_| "커서 체크포인트 잠금 오류".to_string())?
+        .clone();
+    let click_snapshot = clicks
+        .lock()
+        .map_err(|_| "클릭 체크포인트 잠금 오류".to_string())?
+        .clone();
+    write_json_checkpoint(&events_dir.join("pointer.live.json"), &pointer_snapshot)?;
+    write_json_checkpoint(&events_dir.join("clicks.live.json"), &click_snapshot)
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn spawn_tracker(
     app: tauri::AppHandle,
     started: Instant,
+    events_dir: PathBuf,
     origin_x: i32,
     origin_y: i32,
     width: i32,
@@ -432,6 +680,7 @@ fn spawn_tracker(
     thread::spawn(move || {
         let mut previous_buttons = [false; 3];
         let mut previous_f9 = false;
+        let mut last_checkpoint = Instant::now();
         while running.load(Ordering::Relaxed) {
             let t = started.elapsed().as_secs_f64();
             let mut point = POINT::default();
@@ -493,7 +742,16 @@ fn spawn_tracker(
                 close_recording_indicator(&app);
             }
             previous_f9 = f9;
+            if last_checkpoint.elapsed() >= Duration::from_secs(2) {
+                if let Err(error) = checkpoint_recording_events(&events_dir, &pointer, &clicks) {
+                    eprintln!("녹화 이벤트 체크포인트 실패: {error}");
+                }
+                last_checkpoint = Instant::now();
+            }
             thread::sleep(Duration::from_millis(8));
+        }
+        if let Err(error) = checkpoint_recording_events(&events_dir, &pointer, &clicks) {
+            eprintln!("마지막 녹화 이벤트 체크포인트 실패: {error}");
         }
     })
 }
@@ -503,6 +761,7 @@ fn spawn_tracker(
 fn spawn_tracker(
     _app: tauri::AppHandle,
     _started: Instant,
+    events_dir: PathBuf,
     _origin_x: i32,
     _origin_y: i32,
     _width: i32,
@@ -517,13 +776,98 @@ fn spawn_tracker(
         while running.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));
         }
+        let _ = checkpoint_recording_events(&events_dir, &_pointer, &_clicks);
     })
+}
+
+fn spawn_recording_watchdog(app: tauri::AppHandle, recorder: Arc<Mutex<Option<RecordingSession>>>) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(500));
+        let (finished, failed) = {
+            let Ok(mut guard) = recorder.lock() else {
+                restore_main_window(&app);
+                return;
+            };
+            let Some(session) = guard.as_mut() else {
+                return;
+            };
+            let (_, bytes_written) = recording_segment_metrics(&session.segment_dir);
+            if let Some(progress) = read_ffmpeg_progress(&session.progress_path) {
+                if progress > session.last_progress_seconds + 0.001 {
+                    session.last_progress_seconds = progress;
+                    session.last_progress_at = Instant::now();
+                }
+            }
+            if !session.verified && session.last_progress_seconds >= 0.05 && bytes_written > 0 {
+                session.verified = true;
+                let manifest_path = session.project_dir.join("project.json");
+                let mut manifest = read_json_value(&manifest_path, json!({}));
+                manifest["capture"]["verified"] = Value::Bool(true);
+                manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
+                let _ = write_json_checkpoint(&manifest_path, &manifest);
+            }
+            let requested = session.stop_requested.load(Ordering::Relaxed);
+            let process_result = session.child.try_wait();
+            match process_result {
+                Ok(None)
+                    if !requested
+                        && session.failure.is_none()
+                        && recording_is_stalled(
+                            session.started.elapsed(),
+                            session.verified,
+                            session.last_progress_at.elapsed(),
+                        ) =>
+                {
+                    session.failure = Some(if session.verified {
+                        format!(
+                            "실제 영상 저장이 {:.1}초에서 {}초 이상 멈췄습니다. 녹화를 중단하고 저장된 조각을 복구합니다.",
+                            session.last_progress_seconds,
+                            RECORDING_STALL_LIMIT.as_secs()
+                        )
+                    } else {
+                        "녹화기가 실행됐지만 실제 영상 프레임 저장을 확인하지 못했습니다. 빈 녹화로 표시하지 않고 복구를 시도합니다.".to_string()
+                    });
+                    request_session_stop(session);
+                    (false, true)
+                }
+                Ok(None) => (false, session.failure.is_some()),
+                Ok(Some(status)) => {
+                    session.running.store(false, Ordering::Relaxed);
+                    session
+                        .ended_elapsed
+                        .get_or_insert(session.last_progress_seconds);
+                    if !requested && session.failure.is_none() {
+                        session.failure = Some(format!(
+                            "화면 녹화기가 {:.1}초에 예기치 않게 종료됐습니다 (종료 코드 {}). 저장된 구간을 복구합니다.",
+                            session.last_progress_seconds,
+                            status.code().map_or_else(|| "없음".to_string(), |code| code.to_string())
+                        ));
+                        session.stop_requested.store(true, Ordering::Relaxed);
+                    }
+                    (true, session.failure.is_some())
+                }
+                Err(error) => {
+                    session.running.store(false, Ordering::Relaxed);
+                    session.stop_requested.store(true, Ordering::Relaxed);
+                    session.failure = Some(format!("화면 녹화기 상태 확인 실패: {error}"));
+                    (true, true)
+                }
+            }
+        };
+        if failed {
+            restore_main_window(&app);
+        }
+        if finished || failed {
+            return;
+        }
+    });
 }
 
 #[tauri::command]
 fn start_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, RecorderState>,
+    render_state: tauri::State<'_, RenderState>,
     target: Option<CaptureTarget>,
     project_name: Option<String>,
 ) -> Result<StartResult, String> {
@@ -534,10 +878,14 @@ fn start_recording(
     if guard.is_some() {
         return Err("이미 녹화 중입니다.".to_string());
     }
+    if render_state.0.load(Ordering::Acquire) {
+        return Err("영상 렌더링이 끝난 뒤 녹화를 시작해 주세요.".to_string());
+    }
     let ffmpeg = find_ffmpeg()?;
     let project_root = default_project_root()?;
     fs::create_dir_all(&project_root).map_err(|e| e.to_string())?;
-    let project_dir = project_root.join(Local::now().format("%Y%m%d_%H%M%S").to_string());
+    let now = Local::now();
+    let project_dir = project_root.join(now.format("%Y%m%d_%H%M%S_%3f").to_string());
     let project_name = project_name
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -549,6 +897,7 @@ fn start_recording(
     fs::create_dir_all(&segment_dir).map_err(|e| e.to_string())?;
     let segment_pattern = segment_dir.join("screen_%05d.mkv");
     let recording_log_path = project_dir.join("logs").join("recording-ffmpeg.log");
+    let progress_path = project_dir.join("logs").join("recording-progress.log");
     let selected = target.unwrap_or(CaptureTarget {
         mode: "full".to_string(),
         title: None,
@@ -589,6 +938,31 @@ fn start_recording(
     width -= width.rem_euclid(2);
     height -= height.rem_euclid(2);
 
+    let created_at = now.to_rfc3339();
+    let mut draft_manifest = json!({
+        "schemaVersion": 2,
+        "name": project_name,
+        "createdAt": created_at,
+        "updatedAt": created_at,
+        "media": {
+            "screen": "media/screen.mp4",
+            "recovery": "media/screen.mkv",
+            "segments": "media/segments"
+        },
+        "capture": {
+            "mode": capture_mode,
+            "originX": origin_x, "originY": origin_y,
+            "width": width, "height": height,
+            "fps": 30, "duration": 0.0,
+            "inProgress": true, "verified": false
+        },
+        "events": {
+            "pointer": "events/pointer.json", "clicks": "events/clicks.json",
+            "pointerLive": "events/pointer.live.json", "clicksLive": "events/clicks.live.json"
+        }
+    });
+    write_json_checkpoint(&project_dir.join("project.json"), &draft_manifest)?;
+
     let mut command = hidden_command(ffmpeg);
     command.args([
         "-y",
@@ -610,7 +984,7 @@ fn start_recording(
     }
     let recording_log = fs::File::create(&recording_log_path)
         .map_err(|e| format!("녹화 오류 로그를 만들지 못했습니다: {e}"))?;
-    let mut child = command
+    let child = command
         .args(["-i", &input])
         .args([
             "-an",
@@ -625,11 +999,17 @@ fn start_recording(
             "-pix_fmt",
             "yuv420p",
             "-force_key_frames",
-            "expr:gte(t,n_forced*60)",
+            "expr:gte(t,n_forced*10)",
+            "-stats_period",
+            "0.5",
+            "-progress",
+        ])
+        .arg(&progress_path)
+        .args([
             "-f",
             "segment",
             "-segment_time",
-            "60",
+            "10",
             "-reset_timestamps",
             "1",
             "-segment_format",
@@ -639,8 +1019,32 @@ fn start_recording(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::from(recording_log))
-        .spawn()
-        .map_err(|e| format!("화면 녹화 시작 실패: {e}"))?;
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&project_dir);
+            return Err(format!("화면 녹화 시작 실패: {error}"));
+        }
+    };
+    let job = match RecordingJob::attach(&child) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let (_, recorded_bytes) = recording_segment_metrics(&segment_dir);
+            if recorded_bytes == 0 {
+                let _ = fs::remove_dir_all(&project_dir);
+                return Err(error);
+            }
+            draft_manifest["capture"]["inProgress"] = Value::Bool(true);
+            draft_manifest["capture"]["startFailed"] = Value::Bool(true);
+            draft_manifest["failure"] = Value::String(error.clone());
+            draft_manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
+            let _ = write_json_checkpoint(&project_dir.join("project.json"), &draft_manifest);
+            return Err(error);
+        }
+    };
     let ffmpeg_stdin = Arc::new(Mutex::new(child.stdin.take()));
 
     let started = Instant::now();
@@ -651,6 +1055,7 @@ fn start_recording(
     let tracker = spawn_tracker(
         app.clone(),
         started,
+        project_dir.join("events"),
         origin_x,
         origin_y,
         width,
@@ -665,10 +1070,15 @@ fn start_recording(
     *guard = Some(RecordingSession {
         project_dir: project_dir.clone(),
         segment_dir,
+        progress_path,
         project_name,
         capture_mode: capture_mode.clone(),
         child,
+        _job: job,
         started,
+        last_progress_at: started,
+        last_progress_seconds: 0.0,
+        verified: false,
         width,
         height,
         origin_x,
@@ -683,6 +1093,7 @@ fn start_recording(
         failure: None,
     });
     drop(guard);
+    spawn_recording_watchdog(app.clone(), state.0.clone());
     if let Err(error) = show_recording_indicator(&app) {
         eprintln!("{error}");
     }
@@ -697,32 +1108,107 @@ fn start_recording(
     })
 }
 
+fn request_session_stop(session: &RecordingSession) {
+    session.stop_requested.store(true, Ordering::Relaxed);
+    if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
+        if let Some(mut stdin) = stdin_guard.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+    }
+}
+
+fn restore_main_window(app: &tauri::AppHandle) {
+    close_recording_indicator(app);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 #[tauri::command]
-fn recording_status(state: tauri::State<'_, RecorderState>) -> RecordingStatus {
+fn recording_status(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RecorderState>,
+) -> RecordingStatus {
     let Ok(mut guard) = state.0.lock() else {
         return RecordingStatus {
             active: false,
+            verified: false,
             stop_requested: false,
             elapsed: 0.0,
+            segments: 0,
+            bytes_written: 0,
+            health: "failed".to_string(),
             error: Some("녹화 상태를 확인하지 못했습니다.".to_string()),
         };
     };
-    match guard.as_mut() {
+    let result = match guard.as_mut() {
         Some(session) => {
-            let requested = session.stop_requested.load(Ordering::Relaxed);
+            let (segments, bytes_written) = recording_segment_metrics(&session.segment_dir);
+            if let Some(progress) = read_ffmpeg_progress(&session.progress_path) {
+                if progress > session.last_progress_seconds + 0.001 {
+                    session.last_progress_seconds = progress;
+                    session.last_progress_at = Instant::now();
+                }
+            }
+            if !session.verified && session.last_progress_seconds >= 0.05 && bytes_written > 0 {
+                session.verified = true;
+                let manifest_path = session.project_dir.join("project.json");
+                let mut manifest = read_json_value(&manifest_path, json!({}));
+                manifest["capture"]["verified"] = Value::Bool(true);
+                manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
+                let _ = write_json_checkpoint(&manifest_path, &manifest);
+            }
+            let mut requested = session.stop_requested.load(Ordering::Relaxed);
             match session.child.try_wait() {
-                Ok(None) => RecordingStatus {
-                    active: true,
-                    stop_requested: requested,
-                    elapsed: session
-                        .ended_elapsed
-                        .unwrap_or_else(|| session.started.elapsed().as_secs_f64()),
-                    error: session.failure.clone(),
-                },
+                Ok(None) => {
+                    if !requested
+                        && session.failure.is_none()
+                        && recording_is_stalled(
+                            session.started.elapsed(),
+                            session.verified,
+                            session.last_progress_at.elapsed(),
+                        )
+                    {
+                        let message = if session.verified {
+                            format!(
+                                "실제 영상 저장이 {:.1}초에서 {}초 이상 멈췄습니다. 녹화를 중단하고 저장된 조각을 복구합니다.",
+                                session.last_progress_seconds,
+                                RECORDING_STALL_LIMIT.as_secs()
+                            )
+                        } else {
+                            "녹화기가 실행됐지만 실제 영상 프레임 저장을 확인하지 못했습니다. 빈 녹화로 표시하지 않고 복구를 시도합니다.".to_string()
+                        };
+                        session.failure = Some(message);
+                        request_session_stop(session);
+                        requested = true;
+                    }
+                    let health = if session.failure.is_some() {
+                        "stalled"
+                    } else if requested {
+                        "stopping"
+                    } else if session.verified {
+                        "recording"
+                    } else {
+                        "starting"
+                    };
+                    RecordingStatus {
+                        active: !requested && session.failure.is_none(),
+                        verified: session.verified,
+                        stop_requested: requested,
+                        elapsed: session.last_progress_seconds,
+                        segments,
+                        bytes_written,
+                        health: health.to_string(),
+                        error: session.failure.clone(),
+                    }
+                }
                 Ok(Some(status)) => {
                     let elapsed = *session
                         .ended_elapsed
-                        .get_or_insert_with(|| session.started.elapsed().as_secs_f64());
+                        .get_or_insert(session.last_progress_seconds);
                     session.running.store(false, Ordering::Relaxed);
                     if !requested && session.failure.is_none() {
                         session.failure = Some(format!(
@@ -733,22 +1219,35 @@ fn recording_status(state: tauri::State<'_, RecorderState>) -> RecordingStatus {
                     }
                     RecordingStatus {
                         active: false,
+                        verified: session.verified,
                         stop_requested: session.stop_requested.load(Ordering::Relaxed),
                         elapsed,
+                        segments,
+                        bytes_written,
+                        health: if session.failure.is_some() {
+                            "failed"
+                        } else {
+                            "stopping"
+                        }
+                        .to_string(),
                         error: session.failure.clone(),
                     }
                 }
                 Err(error) => {
                     let elapsed = *session
                         .ended_elapsed
-                        .get_or_insert_with(|| session.started.elapsed().as_secs_f64());
+                        .get_or_insert(session.last_progress_seconds);
                     session.running.store(false, Ordering::Relaxed);
                     session.stop_requested.store(true, Ordering::Relaxed);
                     session.failure = Some(format!("화면 녹화기 상태 확인 실패: {error}"));
                     RecordingStatus {
                         active: false,
+                        verified: session.verified,
                         stop_requested: true,
                         elapsed,
+                        segments,
+                        bytes_written,
+                        health: "failed".to_string(),
                         error: session.failure.clone(),
                     }
                 }
@@ -756,11 +1255,21 @@ fn recording_status(state: tauri::State<'_, RecorderState>) -> RecordingStatus {
         }
         None => RecordingStatus {
             active: false,
+            verified: false,
             stop_requested: false,
             elapsed: 0.0,
+            segments: 0,
+            bytes_written: 0,
+            health: "idle".to_string(),
             error: None,
         },
+    };
+    let failed = result.error.is_some();
+    drop(guard);
+    if failed {
+        restore_main_window(&app);
     }
+    result
 }
 
 #[tauri::command]
@@ -775,20 +1284,9 @@ fn request_stop_recording(
     let session = guard
         .as_ref()
         .ok_or_else(|| "녹화 중이 아닙니다.".to_string())?;
-    session.stop_requested.store(true, Ordering::Relaxed);
-    if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
-        if let Some(mut stdin) = stdin_guard.take() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
-        }
-    }
+    request_session_stop(session);
     drop(guard);
-    close_recording_indicator(&app);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    restore_main_window(&app);
     Ok(())
 }
 
@@ -807,21 +1305,22 @@ fn stop_recording(
             .ok_or_else(|| "녹화 중이 아닙니다.".to_string())?
     };
     close_recording_indicator(&app);
-    let observed_elapsed = session
-        .ended_elapsed
-        .unwrap_or_else(|| session.started.elapsed().as_secs_f64());
     session.running.store(false, Ordering::Relaxed);
-    if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
-        if let Some(mut stdin) = stdin_guard.take() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
-        }
-    }
-    let status = session.child.wait().map_err(|e| e.to_string())?;
+    request_session_stop(&session);
+    let (status, forced_stop) =
+        wait_for_child_with_timeout(&mut session.child, RECORDING_STOP_TIMEOUT)?;
+    let observed_elapsed =
+        read_ffmpeg_progress(&session.progress_path).unwrap_or(session.last_progress_seconds);
     if let Some(tracker) = session.tracker.take() {
         let _ = tracker.join();
     }
     let mut warning = session.failure.clone();
+    if forced_stop && warning.is_none() {
+        warning = Some(format!(
+            "녹화기가 {}초 안에 닫히지 않아 강제 종료했습니다. 완료된 녹화 조각은 그대로 복구했습니다.",
+            RECORDING_STOP_TIMEOUT.as_secs()
+        ));
+    }
     if !status.success() && warning.is_none() {
         warning = Some(format!(
             "화면 녹화기가 정상 종료되지 않았습니다 (종료 코드 {}). 저장된 구간을 복구했습니다.",
@@ -841,16 +1340,9 @@ fn stop_recording(
         .lock()
         .map_err(|_| "클릭 데이터 잠금 오류".to_string())?
         .clone();
-    fs::write(
-        session.project_dir.join("events").join("pointer.json"),
-        serde_json::to_vec(&pointer).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        session.project_dir.join("events").join("clicks.json"),
-        serde_json::to_vec(&clicks).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let events_dir = session.project_dir.join("events");
+    write_json_checkpoint(&events_dir.join("pointer.json"), &pointer)?;
+    write_json_checkpoint(&events_dir.join("clicks.json"), &clicks)?;
     let raw_path = session.project_dir.join("media").join("screen.mkv");
     let preview_path = session.project_dir.join("media").join("screen.mp4");
     let recording_log_path = session
@@ -858,26 +1350,7 @@ fn stop_recording(
         .join("logs")
         .join("recording-ffmpeg.log");
     consolidate_recording_segments(&session.segment_dir, &raw_path, &recording_log_path)?;
-    let remux_log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&recording_log_path)
-        .map_err(|error| error.to_string())?;
-    let remux = hidden_command("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&raw_path)
-        .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(&preview_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(remux_log))
-        .status()
-        .map_err(|e| format!("미리보기 MP4 생성 실패: {e}"))?;
-    if !remux.success() {
-        return Err(format!(
-            "미리보기 MP4 생성에 실패했습니다. 원본 MKV와 녹화 조각은 {}에 남아 있습니다.",
-            session.project_dir.join("media").display()
-        ));
-    }
+    remux_recording(&raw_path, &preview_path, &recording_log_path)?;
     let duration = probe_media_duration(&preview_path)?;
     if duration <= 0.0 {
         return Err("실제 녹화 영상 길이가 0초입니다.".to_string());
@@ -889,39 +1362,42 @@ fn stop_recording(
             "화면 기록 길이({duration:.1}초)와 녹화 타이머({observed_elapsed:.1}초)가 달라 실제 영상 길이로 저장했습니다."
         ));
     }
-    fs::write(
-        session.project_dir.join("events").join("pointer.json"),
-        serde_json::to_vec(&pointer).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        session.project_dir.join("events").join("clicks.json"),
-        serde_json::to_vec(&clicks).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    write_json_checkpoint(&events_dir.join("pointer.json"), &pointer)?;
+    write_json_checkpoint(&events_dir.join("clicks.json"), &clicks)?;
     let media_path = preview_path;
-    let now = Local::now();
-    let manifest = json!({
-        "schemaVersion": 1,
-        "name": session.project_name,
-        "createdAt": now.to_rfc3339(),
-        "updatedAt": now.to_rfc3339(),
-        "media": { "screen": "media/screen.mp4", "recovery": "media/screen.mkv" },
-        "capture": {
-            "mode": session.capture_mode,
-            "originX": session.origin_x, "originY": session.origin_y,
-            "width": session.width, "height": session.height,
-            "fps": 30, "duration": duration
-        },
-        "events": { "pointer": "events/pointer.json", "clicks": "events/clicks.json" }
+    let manifest_path = session.project_dir.join("project.json");
+    let mut manifest = read_json_value(&manifest_path, json!({}));
+    manifest["schemaVersion"] = Value::from(2);
+    manifest["name"] = Value::String(session.project_name);
+    manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
+    manifest["media"] = json!({
+        "screen": "media/screen.mp4", "recovery": "media/screen.mkv",
+        "segments": "media/segments"
     });
-    fs::write(
-        session.project_dir.join("project.json"),
-        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    manifest["capture"] = json!({
+        "mode": session.capture_mode,
+        "originX": session.origin_x, "originY": session.origin_y,
+        "width": session.width, "height": session.height,
+        "fps": 30, "duration": duration,
+        "inProgress": false, "verified": session.verified,
+        "recovered": warning.is_some()
+    });
+    manifest["events"] =
+        json!({ "pointer": "events/pointer.json", "clicks": "events/clicks.json" });
+    if let Some(message) = &warning {
+        manifest["recoveryWarning"] = Value::String(message.clone());
+    }
+    write_json_checkpoint(&manifest_path, &manifest)?;
     if warning.is_none() {
         let _ = fs::remove_dir_all(&session.segment_dir);
+        for path in [
+            events_dir.join("pointer.live.json"),
+            events_dir.join("clicks.live.json"),
+        ] {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(sibling_with_suffix(&path, "prev"));
+            let _ = fs::remove_file(sibling_with_suffix(&path, "tmp"));
+        }
     }
 
     Ok(StopResult {
@@ -981,10 +1457,134 @@ fn package_script(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn read_json_value(path: &Path, fallback: Value) -> Value {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(fallback)
+    read_json_checkpoint(path).unwrap_or(fallback)
+}
+
+fn recording_segments_are_stable(segment_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(segment_dir) else {
+        return true;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(OsStr::to_str) == Some("mkv"))
+        .filter_map(|path| path.metadata().ok())
+        .filter_map(|metadata| metadata.modified().ok())
+        .all(|modified| {
+            SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default()
+                >= RECOVERY_STABILITY_DELAY
+        })
+}
+
+fn recover_interrupted_project(project_dir: &Path) -> Result<f64, String> {
+    let manifest_path = project_dir.join("project.json");
+    let mut manifest = read_json_value(&manifest_path, json!({}));
+    let segment_dir = project_dir.join("media").join("segments");
+    recording_segments(&segment_dir)?;
+
+    let raw_path = project_dir.join("media").join("screen.mkv");
+    let preview_path = project_dir.join("media").join("screen.mp4");
+    let log_path = project_dir.join("logs").join("recovery.log");
+    consolidate_recording_segments(&segment_dir, &raw_path, &log_path)?;
+    remux_recording(&raw_path, &preview_path, &log_path)?;
+    let duration = probe_media_duration(&preview_path)?;
+    if duration <= 0.0 {
+        return Err(
+            "복구한 영상의 실제 길이가 0초입니다. 녹화 조각은 그대로 보존했습니다.".to_string(),
+        );
+    }
+
+    let events_dir = project_dir.join("events");
+    let pointer_path = events_dir.join("pointer.json");
+    let clicks_path = events_dir.join("clicks.json");
+    let mut pointer: Vec<PointerSample> = read_json_checkpoint(&pointer_path)
+        .or_else(|| read_json_checkpoint(&events_dir.join("pointer.live.json")))
+        .unwrap_or_default();
+    let mut clicks: Vec<ClickEvent> = read_json_checkpoint(&clicks_path)
+        .or_else(|| read_json_checkpoint(&events_dir.join("clicks.live.json")))
+        .unwrap_or_default();
+    pointer.retain(|sample| sample.t <= duration + 0.05);
+    clicks.retain(|event| event.t <= duration + 0.05);
+    write_json_checkpoint(&pointer_path, &pointer)?;
+    write_json_checkpoint(&clicks_path, &clicks)?;
+
+    manifest["schemaVersion"] = Value::from(2);
+    manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
+    manifest["media"] = json!({
+        "screen": "media/screen.mp4", "recovery": "media/screen.mkv",
+        "segments": "media/segments"
+    });
+    manifest["capture"]["duration"] = Value::from(duration);
+    manifest["capture"]["inProgress"] = Value::Bool(false);
+    manifest["capture"]["verified"] = Value::Bool(true);
+    manifest["capture"]["recovered"] = Value::Bool(true);
+    manifest["events"] =
+        json!({ "pointer": "events/pointer.json", "clicks": "events/clicks.json" });
+    manifest["recoveryWarning"] = Value::String(
+        "앱이 정상 종료되기 전에 끝난 녹화를 완료된 MKV 조각에서 자동 복구했습니다.".to_string(),
+    );
+    write_json_checkpoint(&manifest_path, &manifest)?;
+    Ok(duration)
+}
+
+#[tauri::command]
+fn recover_incomplete_projects(
+    state: tauri::State<'_, RecorderState>,
+) -> Result<RecoveryResult, String> {
+    let active_project = state
+        .0
+        .lock()
+        .map_err(|_| "녹화 상태 잠금 오류".to_string())?
+        .as_ref()
+        .map(|session| session.project_dir.clone());
+    let mut result = RecoveryResult {
+        recovered: 0,
+        pending: 0,
+        failed: Vec::new(),
+    };
+    for root in project_roots()? {
+        if !root.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+            let Ok(entry) = entry else { continue };
+            let project_dir = entry.path();
+            let manifest_path = project_dir.join("project.json");
+            if !project_dir.is_dir() || !manifest_path.exists() {
+                continue;
+            }
+            let manifest = read_json_value(&manifest_path, json!({}));
+            if !manifest
+                .pointer("/capture/inProgress")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if active_project.as_ref() == Some(&project_dir) {
+                result.pending += 1;
+                continue;
+            }
+            let segment_dir = project_dir.join("media").join("segments");
+            if !recording_segments_are_stable(&segment_dir) {
+                result.pending += 1;
+                continue;
+            }
+            match recover_interrupted_project(&project_dir) {
+                Ok(_) => result.recovered += 1,
+                Err(error) => result.failed.push(format!(
+                    "{}: {error}",
+                    manifest
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("이름 없는 녹화")
+                )),
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn checked_project_dir(value: &str) -> Result<PathBuf, String> {
@@ -1012,6 +1612,16 @@ fn checked_project_dir(value: &str) -> Result<PathBuf, String> {
 
 fn project_payload(project_dir: &Path) -> Result<Value, String> {
     let manifest = read_json_value(&project_dir.join("project.json"), json!({}));
+    if manifest
+        .pointer("/capture/inProgress")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(
+            "이 녹화는 중단 복구를 기다리고 있습니다. 잠시 뒤 보관함을 다시 열어 주세요."
+                .to_string(),
+        );
+    }
     let saved_edit = project_dir.join("edit.json");
     let autosave_edit = project_dir.join("edit.autosave.json");
     let edit_path = if autosave_edit.exists()
@@ -1096,6 +1706,14 @@ fn list_projects() -> Result<Value, String> {
                 .as_array()
                 .map(Vec::len)
                 .unwrap_or(0);
+            let in_progress = capture
+                .get("inProgress")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let recovered = capture
+                .get("recovered")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             projects.push(json!({
                 "projectDir": path.to_string_lossy(),
                 "name": manifest.get("name").and_then(Value::as_str).unwrap_or("이름 없는 프로젝트"),
@@ -1107,6 +1725,8 @@ fn list_projects() -> Result<Value, String> {
                 "captureMode": capture.get("mode").and_then(Value::as_str).unwrap_or("full"),
                 "clicks": click_count,
                 "saved": path.join("edit.json").exists(),
+                "inProgress": in_progress,
+                "recovered": recovered,
                 "packagePath": manifest.get("packagePath").and_then(Value::as_str),
             }));
         }
@@ -1130,11 +1750,7 @@ fn load_project(project_dir: String) -> Result<Value, String> {
 #[tauri::command]
 fn autosave_project(project_dir: String, edit: Value) -> Result<(), String> {
     let project_dir = checked_project_dir(&project_dir)?;
-    fs::write(
-        project_dir.join("edit.autosave.json"),
-        serde_json::to_vec_pretty(&edit).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    write_json_checkpoint(&project_dir.join("edit.autosave.json"), &edit)
 }
 
 fn safe_project_name(value: &str) -> String {
@@ -1167,11 +1783,7 @@ fn save_project(app: tauri::AppHandle, request: SaveProjectRequest) -> Result<St
     } else {
         request.name.trim()
     };
-    fs::write(
-        project_dir.join("edit.json"),
-        serde_json::to_vec_pretty(&request.edit).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+    write_json_checkpoint(&project_dir.join("edit.json"), &request.edit)?;
 
     let mut manifest = read_json_value(&project_dir.join("project.json"), json!({}));
     manifest["name"] = Value::String(project_name.to_string());
@@ -1191,11 +1803,7 @@ fn save_project(app: tauri::AppHandle, request: SaveProjectRequest) -> Result<St
         safe_project_name(project_name)
     ));
     manifest["packagePath"] = Value::String(package_path.to_string_lossy().to_string());
-    fs::write(
-        project_dir.join("project.json"),
-        serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+    write_json_checkpoint(&project_dir.join("project.json"), &manifest)?;
 
     let output = hidden_command("python")
         .arg(package_script(&app)?)
@@ -1233,12 +1841,27 @@ fn render_project_blocking(
             serde_json::to_vec_pretty(&request.edit).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let output = hidden_command("python")
+        let mut child = hidden_command("python")
             .arg(renderer_script(&app)?)
             .arg(&project_dir)
             .arg(&render_edit)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("렌더러 실행 실패: {e}"))?;
+        let _job = match RecordingJob::attach(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "렌더 프로세스를 안전하게 보호하지 못했습니다: {error}"
+                ));
+            }
+        };
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("렌더러 종료 확인 실패: {e}"))?;
         if !output.status.success() {
             return Err(format!(
                 "렌더 실패: {}",
@@ -1271,10 +1894,34 @@ fn render_project_blocking(
 }
 
 #[tauri::command]
-async fn render_project(app: tauri::AppHandle, request: RenderRequest) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || render_project_blocking(app, request))
-        .await
-        .map_err(|error| format!("렌더 작업 스레드 오류: {error}"))?
+async fn render_project(
+    app: tauri::AppHandle,
+    request: RenderRequest,
+    recorder_state: tauri::State<'_, RecorderState>,
+    render_state: tauri::State<'_, RenderState>,
+) -> Result<String, String> {
+    {
+        let recorder_guard = recorder_state
+            .0
+            .lock()
+            .map_err(|_| "녹화 상태 잠금 오류".to_string())?;
+        if recorder_guard.is_some() {
+            return Err("녹화 중에는 영상을 렌더링할 수 없습니다.".to_string());
+        }
+        if render_state
+            .0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("이미 영상 렌더링이 진행 중입니다.".to_string());
+        }
+    }
+    let result =
+        tauri::async_runtime::spawn_blocking(move || render_project_blocking(app, request))
+            .await
+            .map_err(|error| format!("렌더 작업 스레드 오류: {error}"));
+    render_state.0.store(false, Ordering::Release);
+    result?
 }
 
 #[tauri::command]
@@ -1299,11 +1946,168 @@ fn reveal_path(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+
+    fn test_dir(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("heukcap-{label}-{}-{unique}", std::process::id()))
+    }
+
+    #[test]
+    fn parses_actual_ffmpeg_output_time() {
+        let progress = "out_time_us=500000\nprogress=continue\nout_time_us=2345000\nprogress=end\n";
+        assert_eq!(parse_ffmpeg_progress(progress), Some(2.345));
+        assert_eq!(
+            parse_ffmpeg_progress("out_time=01:02:03.500000\n"),
+            Some(3723.5)
+        );
+    }
+
+    #[test]
+    fn only_calls_verified_recording_stalled_after_progress_stops() {
+        assert!(!recording_is_stalled(
+            Duration::from_secs(20),
+            true,
+            Duration::from_secs(5)
+        ));
+        assert!(recording_is_stalled(
+            Duration::from_secs(20),
+            true,
+            Duration::from_secs(6)
+        ));
+        assert!(!recording_is_stalled(
+            Duration::from_secs(9),
+            false,
+            Duration::from_secs(9)
+        ));
+        assert!(recording_is_stalled(
+            Duration::from_secs(10),
+            false,
+            Duration::from_secs(10)
+        ));
+    }
+
+    #[test]
+    fn checkpoint_keeps_a_readable_previous_copy() {
+        let root = test_dir("checkpoint");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("events.json");
+        write_json_checkpoint(&path, &vec![1_u8]).unwrap();
+        write_json_checkpoint(&path, &vec![2_u8]).unwrap();
+        fs::write(&path, b"{").unwrap();
+        let recovered: Vec<u8> = read_json_checkpoint(&path).unwrap();
+        assert_eq!(recovered, vec![1]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rebuilds_an_interrupted_project_from_segments_and_live_events() {
+        let root = test_dir("recovery");
+        let segment_dir = root.join("media").join("segments");
+        let events_dir = root.join("events");
+        fs::create_dir_all(&segment_dir).unwrap();
+        fs::create_dir_all(&events_dir).unwrap();
+        fs::create_dir_all(root.join("logs")).unwrap();
+        let segment_pattern = segment_dir.join("screen_%05d.mkv");
+        let status = hidden_command("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x90:rate=30:duration=2.4",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-reset_timestamps",
+                "1",
+                "-segment_format",
+                "matroska",
+            ])
+            .arg(&segment_pattern)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        write_json_checkpoint(
+            &root.join("project.json"),
+            &json!({
+                "schemaVersion": 2,
+                "name": "중단 복구 테스트",
+                "createdAt": "2026-08-28T00:00:00+09:00",
+                "updatedAt": "2026-08-28T00:00:00+09:00",
+                "capture": { "mode": "full", "width": 160, "height": 90, "fps": 30, "duration": 0, "inProgress": true }
+            }),
+        )
+        .unwrap();
+        write_json_checkpoint(
+            &events_dir.join("pointer.live.json"),
+            &vec![
+                PointerSample {
+                    t: 0.5,
+                    x: 10.0,
+                    y: 10.0,
+                    cursor_handle: 1,
+                    visible: true,
+                },
+                PointerSample {
+                    t: 9.0,
+                    x: 20.0,
+                    y: 20.0,
+                    cursor_handle: 1,
+                    visible: true,
+                },
+            ],
+        )
+        .unwrap();
+        write_json_checkpoint(
+            &events_dir.join("clicks.live.json"),
+            &Vec::<ClickEvent>::new(),
+        )
+        .unwrap();
+
+        let duration = recover_interrupted_project(&root).unwrap();
+        assert!((2.3..=2.5).contains(&duration));
+        assert!(root.join("media").join("screen.mkv").exists());
+        assert!(root.join("media").join("screen.mp4").exists());
+        let manifest = read_json_value(&root.join("project.json"), json!({}));
+        assert_eq!(
+            manifest.pointer("/capture/inProgress"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            manifest.pointer("/capture/recovered"),
+            Some(&Value::Bool(true))
+        );
+        let pointer: Vec<PointerSample> =
+            read_json_checkpoint(&events_dir.join("pointer.json")).unwrap();
+        assert_eq!(pointer.len(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecorderState::default())
+        .manage(RenderState::default())
         .setup(|app| {
             close_recording_indicator(app.handle());
             Ok(())
@@ -1325,6 +2129,7 @@ pub fn run() {
             recording_status,
             request_stop_recording,
             stop_recording,
+            recover_incomplete_projects,
             list_projects,
             load_project,
             autosave_project,

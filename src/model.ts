@@ -47,6 +47,8 @@ export type ProjectSummary = {
   captureMode: CaptureMode;
   clicks: number;
   saved: boolean;
+  inProgress?: boolean;
+  recovered?: boolean;
   packagePath?: string;
 };
 

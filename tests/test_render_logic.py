@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ from render_project import (  # noqa: E402
     draw_cursor,
     draw_subtitle,
     generate_zoom_segments,
+    next_export_path,
     parse_subtitle_runs,
     sequence_intervals,
     write_render_progress,
@@ -25,6 +27,17 @@ from render_project import (  # noqa: E402
 
 
 class RenderLogicTests(unittest.TestCase):
+    def test_export_names_are_korean_and_increment_per_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exports = Path(directory)
+            target_date = date(2026, 8, 28)
+            self.assertEqual(next_export_path(exports, target_date).name, "흙캡_녹화_20260828_000.mp4")
+            (exports / "흙캡_녹화_20260828_000.mp4").touch()
+            (exports / "흙캡_녹화_20260828_002.mp4").touch()
+            (exports / "흙캡_녹화_20260827_099.mp4").touch()
+            (exports / "HeukCap_20260828_060210.mp4").touch()
+            self.assertEqual(next_export_path(exports, target_date).name, "흙캡_녹화_20260828_003.mp4")
+
     def test_zoom_timing_is_carried_into_segments(self):
         segments = generate_zoom_segments(
             [{"t": 1.0, "x": 300, "y": 240, "button": "left"}],

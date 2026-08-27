@@ -10,7 +10,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date
 from pathlib import Path
 
 import cv2
@@ -44,6 +44,20 @@ def write_render_progress(
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     os.replace(temporary, path)
+
+
+def next_export_path(exports: Path, export_date: date | None = None) -> Path:
+    """Return the next dated Korean export name without overwriting prior renders."""
+    date_stamp = (export_date or date.today()).strftime("%Y%m%d")
+    prefix = f"흙캡_녹화_{date_stamp}_"
+    pattern = re.compile(rf"^{re.escape(prefix)}(\d{{3,}})\.mp4$")
+    indices = []
+    for path in exports.iterdir():
+        match = pattern.fullmatch(path.name)
+        if path.is_file() and match:
+            indices.append(int(match.group(1)))
+    next_index = max(indices, default=-1) + 1
+    return exports / f"{prefix}{next_index:03d}.mp4"
 
 
 def color_bgr(value: str) -> np.ndarray:
@@ -607,7 +621,7 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
 
     exports = project_dir / "exports"
     exports.mkdir(parents=True, exist_ok=True)
-    output_path = exports / f"HeukCap_{datetime.now():%Y%m%d_%H%M%S}.mp4"
+    output_path = next_export_path(exports)
     command = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{output_w}x{output_h}",

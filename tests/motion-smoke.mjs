@@ -27,6 +27,7 @@ const loaded = {
     duration: 4,
     width: 1280,
     height: 720,
+    fps: 30,
     pointerSamples: pointers.length,
     clicks: clickEvents.length,
     captureMode: "full",
@@ -72,7 +73,7 @@ await page.goto(baseUrl, { waitUntil: "networkidle" });
 await page.getByRole("button", { name: "보관함" }).click();
 await page.getByRole("button", { name: "열기" }).click();
 await page.waitForTimeout(500);
-await page.getByRole("button", { name: "▶" }).click();
+await page.getByRole("button", { name: "재생" }).click();
 const metrics = await page.evaluate(() => new Promise((resolve) => {
   const samples = [];
   let count = 0;

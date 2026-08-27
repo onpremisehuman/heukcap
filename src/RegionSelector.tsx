@@ -6,6 +6,25 @@ type Selection = { left: number; top: number; width: number; height: number };
 export type RegionPreview = { x: number; y: number; width: number; height: number; imagePath: string };
 export type SelectedRegion = { x: number; y: number; width: number; height: number };
 
+export function regionFromSelection(
+  preview: RegionPreview,
+  selection: Selection,
+  canvasWidth: number,
+  canvasHeight: number,
+): SelectedRegion {
+  const scaleX = preview.width / Math.max(1, canvasWidth);
+  const scaleY = preview.height / Math.max(1, canvasHeight);
+  const maxWidth = Math.max(2, preview.width - preview.width % 2);
+  const maxHeight = Math.max(2, preview.height - preview.height % 2);
+  const width = Math.min(maxWidth, Math.max(80, Math.round(selection.width * scaleX / 2) * 2));
+  const height = Math.min(maxHeight, Math.max(60, Math.round(selection.height * scaleY / 2) * 2));
+  const requestedX = preview.x + Math.round(selection.left * scaleX);
+  const requestedY = preview.y + Math.round(selection.top * scaleY);
+  const x = Math.max(preview.x, Math.min(preview.x + preview.width - width, requestedX));
+  const y = Math.max(preview.y, Math.min(preview.y + preview.height - height, requestedY));
+  return { x, y, width, height };
+}
+
 export default function RegionSelector({ preview, onSelected, onCancel }: {
   preview: RegionPreview;
   onSelected: (region: SelectedRegion) => void;
@@ -32,13 +51,7 @@ export default function RegionSelector({ preview, onSelected, onCancel }: {
     if (!canvas || !selection || selection.width < 28 || selection.height < 22) {
       setStart(null); setCurrent(null); return;
     }
-    const scaleX = preview.width / canvas.clientWidth;
-    const scaleY = preview.height / canvas.clientHeight;
-    const x = preview.x + Math.round(selection.left * scaleX);
-    const y = preview.y + Math.round(selection.top * scaleY);
-    const width = Math.max(80, Math.round(selection.width * scaleX / 2) * 2);
-    const height = Math.max(60, Math.round(selection.height * scaleY / 2) * 2);
-    onSelected({ x, y, width, height });
+    onSelected(regionFromSelection(preview, selection, canvas.clientWidth, canvas.clientHeight));
   }
 
   return (

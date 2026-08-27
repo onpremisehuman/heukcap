@@ -82,6 +82,7 @@ pub struct StopResult {
     duration: f64,
     width: i32,
     height: i32,
+    fps: i32,
     pointer_samples: usize,
     clicks: usize,
     warning: Option<String>,
@@ -545,6 +546,30 @@ fn capture_bounds() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
 }
 
+fn clamp_capture_region(
+    desktop: (i32, i32, i32, i32),
+    requested: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (desktop_x, desktop_y, desktop_width, desktop_height) = desktop;
+    let (requested_x, requested_y, requested_width, requested_height) = requested;
+    let desktop_width = desktop_width.max(2);
+    let desktop_height = desktop_height.max(2);
+    let mut width = requested_width.max(160).min(desktop_width);
+    let mut height = requested_height.max(100).min(desktop_height);
+    width -= width.rem_euclid(2);
+    height -= height.rem_euclid(2);
+
+    let max_x = desktop_x
+        .saturating_add(desktop_width)
+        .saturating_sub(width);
+    let max_y = desktop_y
+        .saturating_add(desktop_height)
+        .saturating_sub(height);
+    let x = requested_x.clamp(desktop_x, max_x);
+    let y = requested_y.clamp(desktop_y, max_y);
+    (x, y, width, height)
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !IsWindowVisible(hwnd).as_bool() {
@@ -911,10 +936,15 @@ fn start_recording(
     let (origin_x, origin_y, mut width, mut height, input) = match capture_mode.as_str() {
         "region" => {
             let (desktop_x, desktop_y, desktop_w, desktop_h) = capture_bounds();
-            let x = selected.x.unwrap_or(desktop_x);
-            let y = selected.y.unwrap_or(desktop_y);
-            let width = selected.width.unwrap_or(desktop_w).clamp(160, desktop_w);
-            let height = selected.height.unwrap_or(desktop_h).clamp(100, desktop_h);
+            let (x, y, width, height) = clamp_capture_region(
+                (desktop_x, desktop_y, desktop_w, desktop_h),
+                (
+                    selected.x.unwrap_or(desktop_x),
+                    selected.y.unwrap_or(desktop_y),
+                    selected.width.unwrap_or(desktop_w),
+                    selected.height.unwrap_or(desktop_h),
+                ),
+            );
             (x, y, width, height, "desktop".to_string())
         }
         "window" => {
@@ -1406,6 +1436,7 @@ fn stop_recording(
         duration,
         width: session.width,
         height: session.height,
+        fps: 30,
         pointer_samples: pointer.len(),
         clicks: clicks.len(),
         warning,
@@ -1476,6 +1507,20 @@ fn recording_segments_are_stable(segment_dir: &Path) -> bool {
                 .unwrap_or_default()
                 >= RECOVERY_STABILITY_DELAY
         })
+}
+
+fn mark_empty_recording_failed(
+    project_dir: &Path,
+    manifest: &mut Value,
+    message: &str,
+) -> Result<(), String> {
+    manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
+    manifest["capture"]["inProgress"] = Value::Bool(false);
+    manifest["capture"]["verified"] = Value::Bool(false);
+    manifest["capture"]["failed"] = Value::Bool(true);
+    manifest["capture"]["duration"] = Value::from(0.0);
+    manifest["recoveryWarning"] = Value::String(message.to_string());
+    write_json_checkpoint(&project_dir.join("project.json"), manifest)
 }
 
 fn recover_interrupted_project(project_dir: &Path) -> Result<f64, String> {
@@ -1568,6 +1613,21 @@ fn recover_incomplete_projects(
                 continue;
             }
             let segment_dir = project_dir.join("media").join("segments");
+            let (segment_count, segment_bytes) = recording_segment_metrics(&segment_dir);
+            if segment_count == 0 || segment_bytes == 0 {
+                let name = manifest
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("이름 없는 녹화")
+                    .to_string();
+                let message = "녹화 장치가 첫 영상 프레임을 만들기 전에 종료되어 복구할 원본이 없습니다. 실패 기록과 오류 로그는 보관했습니다.";
+                let mut failed_manifest = manifest;
+                match mark_empty_recording_failed(&project_dir, &mut failed_manifest, message) {
+                    Ok(()) => result.failed.push(format!("{name}: {message}")),
+                    Err(error) => result.failed.push(format!("{name}: {error}")),
+                }
+                continue;
+            }
             if !recording_segments_are_stable(&segment_dir) {
                 result.pending += 1;
                 continue;
@@ -1612,6 +1672,13 @@ fn checked_project_dir(value: &str) -> Result<PathBuf, String> {
 
 fn project_payload(project_dir: &Path) -> Result<Value, String> {
     let manifest = read_json_value(&project_dir.join("project.json"), json!({}));
+    if manifest
+        .pointer("/capture/failed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err("이 녹화는 첫 영상 프레임이 저장되기 전에 실패해 열 수 있는 원본이 없습니다. 보관함의 폴더 버튼에서 오류 로그를 확인할 수 있습니다.".to_string());
+    }
     if manifest
         .pointer("/capture/inProgress")
         .and_then(Value::as_bool)
@@ -1666,6 +1733,7 @@ fn project_payload(project_dir: &Path) -> Result<Value, String> {
             "duration": effective_duration,
             "width": capture.get("width").and_then(Value::as_i64).unwrap_or(0),
             "height": capture.get("height").and_then(Value::as_i64).unwrap_or(0),
+            "fps": capture.get("fps").and_then(Value::as_f64).unwrap_or(30.0),
             "pointerSamples": pointers.as_array().map(Vec::len).unwrap_or(0),
             "clicks": clicks.as_array().map(Vec::len).unwrap_or(0),
             "captureMode": capture.get("mode").and_then(Value::as_str).unwrap_or("full"),
@@ -1714,6 +1782,10 @@ fn list_projects() -> Result<Value, String> {
                 .get("recovered")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let failed = capture
+                .get("failed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             projects.push(json!({
                 "projectDir": path.to_string_lossy(),
                 "name": manifest.get("name").and_then(Value::as_str).unwrap_or("이름 없는 프로젝트"),
@@ -1727,6 +1799,7 @@ fn list_projects() -> Result<Value, String> {
                 "saved": path.join("edit.json").exists(),
                 "inProgress": in_progress,
                 "recovered": recovered,
+                "failed": failed,
                 "packagePath": manifest.get("packagePath").and_then(Value::as_str),
             }));
         }
@@ -1957,6 +2030,46 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("heukcap-{label}-{}-{unique}", std::process::id()))
+    }
+
+    #[test]
+    fn clamps_the_real_failed_region_inside_the_desktop() {
+        let region = clamp_capture_region((0, 0, 1920, 1080), (6, 5, 1920, 1022));
+        assert_eq!(region, (0, 5, 1920, 1022));
+        assert!(region.0 + region.2 <= 1920);
+        assert!(region.1 + region.3 <= 1080);
+    }
+
+    #[test]
+    fn clamps_regions_on_a_negative_origin_multi_monitor_desktop() {
+        let region = clamp_capture_region((-1920, -120, 4480, 1560), (2400, 1300, 900, 500));
+        assert_eq!(region, (1660, 940, 900, 500));
+        assert!(region.0 >= -1920);
+        assert!(region.0 + region.2 <= 2560);
+        assert!(region.1 >= -120);
+        assert!(region.1 + region.3 <= 1440);
+    }
+
+    #[test]
+    fn empty_interrupted_recording_becomes_an_honest_failed_draft() {
+        let root = test_dir("empty-recording");
+        fs::create_dir_all(&root).unwrap();
+        let mut manifest = json!({
+            "name": "빈 녹화",
+            "capture": { "duration": 0, "inProgress": true, "verified": false }
+        });
+        mark_empty_recording_failed(&root, &mut manifest, "첫 프레임 없음").unwrap();
+        let saved = read_json_value(&root.join("project.json"), json!({}));
+        assert_eq!(
+            saved.pointer("/capture/inProgress"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(saved.pointer("/capture/failed"), Some(&Value::Bool(true)));
+        assert_eq!(
+            saved.pointer("/recoveryWarning").and_then(Value::as_str),
+            Some("첫 프레임 없음")
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

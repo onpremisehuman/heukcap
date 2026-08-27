@@ -7,7 +7,7 @@ const root = path.resolve("tests/fixture_project");
 const edit = JSON.parse(fs.readFileSync(path.join(root, "edit.json"), "utf8"));
 const projectDir = root.replaceAll("\\", "/");
 const loaded = {
-  project: { projectDir, mediaPath: `${projectDir}/media/screen.mp4`, duration: 4, width: 1280, height: 720, pointerSamples: 0, clicks: 0, captureMode: "full" },
+  project: { projectDir, mediaPath: `${projectDir}/media/screen.mp4`, duration: 4, width: 1280, height: 720, fps: 30, pointerSamples: 0, clicks: 0, captureMode: "full" },
   name: "편집 QA",
   createdAt: "2026-08-27T00:00:00+09:00",
   updatedAt: "2026-08-27T00:00:00+09:00",

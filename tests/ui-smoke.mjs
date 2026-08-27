@@ -31,6 +31,15 @@ for (const target of [
   await page.getByRole("button", { name: /자막/ }).click();
   await page.getByRole("button", { name: /시퀀스/ }).click();
   await page.getByRole("button", { name: /스타일/ }).click();
+  const clampedRegion = await page.evaluate(async () => {
+    const { regionFromSelection } = await import("/src/RegionSelector.tsx");
+    return regionFromSelection(
+      { x: 0, y: 0, width: 1920, height: 1080, imagePath: "unused" },
+      { left: 6, top: 5, width: 1920, height: 1022 },
+      1920,
+      1080,
+    );
+  });
   const metrics = await page.evaluate(() => ({
     title: document.title,
     bodyWidth: document.body.scrollWidth,
@@ -45,7 +54,7 @@ for (const target of [
   }));
   const screenshot = path.resolve(`tests/ui-${target.name}.png`);
   await page.screenshot({ path: screenshot, fullPage: true });
-  results.push({ target, metrics, consoleErrors, failedRequests, screenshot, motionScreenshot });
+  results.push({ target, metrics, clampedRegion, consoleErrors, failedRequests, screenshot, motionScreenshot });
   await page.close();
 }
 
@@ -55,4 +64,5 @@ for (const result of results) {
   if (result.consoleErrors.length || result.failedRequests.length) throw new Error(`${result.target.name}: console/network error`);
   if (result.metrics.overflowX || result.metrics.overflowY) throw new Error(`${result.target.name}: viewport overflow`);
   if (result.metrics.appName !== "흙캡" || !result.metrics.title.startsWith("흙캡")) throw new Error(`${result.target.name}: product name mismatch`);
+  if (result.clampedRegion.x + result.clampedRegion.width > 1920 || result.clampedRegion.y + result.clampedRegion.height > 1080) throw new Error(`${result.target.name}: selected region overflow`);
 }

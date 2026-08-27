@@ -18,6 +18,7 @@ export type ProjectInfo = {
   duration: number;
   width: number;
   height: number;
+  fps?: number;
   pointerSamples: number;
   clicks: number;
   captureMode?: CaptureMode;
@@ -49,6 +50,7 @@ export type ProjectSummary = {
   saved: boolean;
   inProgress?: boolean;
   recovered?: boolean;
+  failed?: boolean;
   packagePath?: string;
 };
 

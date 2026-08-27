@@ -53,6 +53,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .record-button.stop { border-color: var(--danger) !important; background: var(--danger) !important; }
 .record-button.stop i { border: 0; border-radius: 2px; background: #fff; box-shadow: none; }
 .render-button { border-color: var(--lime) !important; color: var(--ink); background: var(--lime) !important; }
+.render-progress { position: absolute; z-index: 4; right: 0; bottom: 0; left: 0; height: 5px; overflow: visible; background: #dce8f7; }
+.render-progress > i { display: block; height: 100%; background: linear-gradient(90deg, var(--blue), var(--ice), var(--lime)); transition: width .25s linear; }
+.render-progress > span { position: absolute; right: 18px; bottom: 7px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 5px; color: var(--blue-dark); background: #fffffff2; box-shadow: 0 3px 8px rgba(36, 77, 133, .1); font-size: 9px; font-weight: 800; white-space: nowrap; }
 
 .capture-picker { position: absolute; top: 61px; right: 126px; width: 370px; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: #fff; box-shadow: 0 24px 60px rgba(16, 32, 51, .22); }
 .capture-picker-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 13px; }
@@ -96,6 +99,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .preview-click.glow { border-width: 8px; box-shadow: 0 0 22px currentColor, inset 0 0 17px currentColor; }
 .preview-click.dot { border: 0; background: currentColor; box-shadow: 0 0 0 8px #ffffff99, 0 0 20px currentColor; }
 .preview-click.spark { border: 0; background: conic-gradient(from 0deg, currentColor 0 7deg, transparent 7deg 38deg, currentColor 38deg 45deg, transparent 45deg 83deg, currentColor 83deg 90deg, transparent 90deg); mask: radial-gradient(circle, transparent 0 31%, #000 33%); }
+.preview-subtitle { position: absolute; z-index: 7; right: 7%; bottom: 7%; left: 7%; padding: .28em .65em .34em; color: #fff; font-weight: 800; line-height: 1.35; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; text-shadow: 0 2px 3px #000, 0 0 8px #000b; pointer-events: none; }
 .empty-stage { width: 100%; padding: 24px; text-align: center; color: #fff; }
 .empty-stage h2 { margin: 8px 0 8px; font-size: clamp(21px, 2.3vw, 31px); letter-spacing: -.05em; }
 .empty-stage p { width: min(620px, 78%); margin: 0 auto 20px; color: #dfeaff; font-size: 13px; line-height: 1.55; }
@@ -152,7 +156,10 @@ input[type="range"] { width: 100%; accent-color: var(--blue); }
 .single-color input { width: 42px; height: 28px; padding: 2px; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
 .item-list { display: grid; gap: 8px; }
 .edit-item { padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--page); }
+.edit-item.selected { border-color: var(--blue); background: var(--soft); box-shadow: inset 4px 0 var(--lime); }
 .edit-item textarea { width: 100%; min-height: 56px; resize: vertical; margin-bottom: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: #fff; font-size: 12px; }
+.caption-quick-actions { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 4px; margin-bottom: 8px; }
+.caption-quick-actions button { min-height: 28px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; color: var(--blue-dark); background: #fff; font-size: 9px; font-weight: 700; cursor: pointer; }
 .remove { margin-top: 8px; padding: 0; border: 0; color: var(--danger); background: none; font-size: 11px; cursor: pointer; }
 .empty-list { padding: 20px 0; text-align: center; color: var(--muted); font-size: 12px; }
 .sequence-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 14px; }
@@ -175,15 +182,20 @@ input[type="range"] { width: 100%; accent-color: var(--blue); }
 .track > span { color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .08em; }
 .track-lane { position: relative; height: 39px; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: var(--page); }
 .sequence-lane { display: flex; width: 100%; height: 100%; gap: 2px; padding: 3px; }
-.sequence-clip { min-width: 32px; height: 31px; overflow: hidden; padding: 2px 7px; border: 1px solid #a8c7ef; border-radius: 4px; color: var(--blue-dark); background: #dcecff; text-align: left; cursor: grab; }
+.sequence-clip { position: relative; min-width: 32px; height: 31px; overflow: hidden; padding: 2px 10px; border: 1px solid #a8c7ef; border-radius: 4px; color: var(--blue-dark); background: #dcecff; text-align: left; cursor: grab; user-select: none; }
 .sequence-clip b, .sequence-clip span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sequence-clip b { font-size: 9px; }
-.sequence-clip span { color: var(--muted); font-size: 8px; }
+.sequence-clip .clip-duration { color: var(--muted); font-size: 8px; }
 .sequence-clip.selected { border-color: var(--blue); background: var(--lime); box-shadow: inset 0 0 0 1px #fff8; }
+.clip-trim-handle { position: absolute; z-index: 3; top: 0; bottom: 0; width: 8px; overflow: visible !important; background: var(--lime); cursor: ew-resize; touch-action: none; }
+.clip-trim-handle::after { content: ""; position: absolute; top: 9px; left: 3px; width: 2px; height: 11px; border-radius: 2px; background: var(--blue-dark); box-shadow: 0 0 0 1px #fff7; }
+.clip-trim-handle.left { left: 0; border-right: 1px solid #8bbd36; }
+.clip-trim-handle.right { right: 0; border-left: 1px solid #8bbd36; }
 .click-marker { position: absolute; top: 6px; width: 10px; height: 25px; margin-left: -5px; border: 2px solid #fff; border-radius: 5px; background: var(--blue); box-shadow: 0 1px 4px rgba(36, 77, 133, .28); cursor: pointer; }
 .click-marker::after { content: ""; position: absolute; top: 7px; left: 2px; width: 2px; height: 7px; border-radius: 2px; background: var(--lime); }
 .zoom-block { position: absolute; top: 5px; height: 27px; overflow: hidden; min-width: 8px; border: 1px solid #8bbd36; border-radius: 4px; color: #365400; background: #dcf7a2; font-size: 8px; font-weight: 800; cursor: pointer; }
-.caption-block { position: absolute; top: 5px; height: 27px; overflow: hidden; padding: 0 8px; border-radius: 4px; color: #fff; background: var(--blue-dark); font-size: 9px; line-height: 27px; white-space: nowrap; }
+.caption-block { position: absolute; top: 5px; height: 27px; overflow: hidden; padding: 0 8px; border: 1px solid transparent; border-radius: 4px; color: #fff; background: var(--blue-dark); font-size: 9px; line-height: 25px; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.caption-block.selected { border-color: var(--lime); box-shadow: 0 0 0 2px #cef26d55; }
 
 .countdown-overlay, .modal-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 24px; background: rgba(16, 32, 51, .54); backdrop-filter: blur(7px); }
 .countdown-card { width: min(440px, 100%); padding: 31px; border: 1px solid #ffffff99; border-radius: 20px; background: #fff; box-shadow: 0 30px 90px rgba(16, 32, 51, .36); text-align: center; }

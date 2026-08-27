@@ -11,7 +11,9 @@ import {
   pointerAt, presetSize, previewZoom, sequenceDuration, smoothPointerSamples, sourceCanvasSize,
 } from "./model";
 
-type RecordingStatus = { active: boolean; stopRequested: boolean; elapsed: number };
+type RecordingStatus = { active: boolean; stopRequested: boolean; elapsed: number; error?: string };
+type StopRecordingResult = ProjectInfo & { warning?: string };
+type RenderProgress = { status: "queued" | "preparing" | "rendering" | "complete" | "error"; percent: number; currentFrame: number; totalFrames: number; message?: string; output?: string };
 type RecordingPhase = "idle" | "countdown" | "starting" | "recording" | "stopping";
 type Region = { x: number; y: number; width: number; height: number };
 type HydratedProject = { loaded: LoadedProject; edit: EditState };
@@ -47,11 +49,15 @@ function CursorGlyph({ style }: { style: CursorStyle }) {
 
 function hydrateProject(loaded: LoadedProject): HydratedProject {
   const canvas = sourceCanvasSize(loaded.project.width, loaded.project.height);
+  const duration = loaded.project.duration;
+  const clipped = clipsFromLegacy(loaded.edit, duration)
+    .map((clip) => ({ ...clip, sourceStart: Math.max(0, Math.min(duration, clip.sourceStart)), sourceEnd: Math.max(0, Math.min(duration, clip.sourceEnd)) }))
+    .filter((clip) => clip.sourceEnd - clip.sourceStart > 0.02);
   const edit: EditState = {
     ...initialEdit, ...canvas, ...loaded.edit,
-    trimEnd: loaded.edit.trimEnd || loaded.project.duration,
-    cuts: loaded.edit.cuts ?? [], subtitles: (loaded.edit.subtitles ?? []).map((subtitle, index) => ({ ...subtitle, id: subtitle.id || id(`subtitle-${index}`) })), zooms: [],
-    clips: clipsFromLegacy(loaded.edit, loaded.project.duration),
+    trimEnd: Math.min(duration, loaded.edit.trimEnd || duration),
+    cuts: loaded.edit.cuts ?? [], subtitles: (loaded.edit.subtitles ?? []).filter((subtitle) => subtitle.start < duration).map((subtitle, index) => ({ ...subtitle, start: Math.max(0, subtitle.start), end: Math.min(duration, subtitle.end), id: subtitle.id || id(`subtitle-${index}`) })), zooms: [],
+    clips: clipped.length ? clipped : clipsFromLegacy({}, duration),
   };
   return { loaded, edit };
 }
@@ -63,7 +69,9 @@ function App() {
   const countdownTokenRef = useRef(0);
   const playbackClipIndexRef = useRef(0);
   const allowCloseRef = useRef(false);
+  const recordingErrorRef = useRef("");
   const draggedClipRef = useRef<string | null>(null);
+  const clipTrimRef = useRef<{ clipId: string; edge: "start" | "end"; startX: number; sourceStart: number; sourceEnd: number; laneWidth: number; timelineDuration: number } | null>(null);
 
   const [phase, setPhase] = useState<RecordingPhase>("idle");
   const [elapsed, setElapsed] = useState(0);
@@ -80,6 +88,7 @@ function App() {
   const [autosaveState, setAutosaveState] = useState("저장된 프로젝트 없음");
   const [status, setStatus] = useState("캡처 대상을 고르고 녹화를 시작하세요.");
   const [rendering, setRendering] = useState(false);
+  const [renderProgress, setRenderProgress] = useState<RenderProgress | null>(null);
   const [saving, setSaving] = useState(false);
   const [lastOutput, setLastOutput] = useState("");
   const [activePanel, setActivePanel] = useState<"style" | "motion" | "caption" | "cut">("style");
@@ -93,6 +102,7 @@ function App() {
   const [libraryProjects, setLibraryProjects] = useState<ProjectSummary[]>([]);
   const [exitPromptOpen, setExitPromptOpen] = useState(false);
   const [selectedClipId, setSelectedClipId] = useState("");
+  const [selectedSubtitleId, setSelectedSubtitleId] = useState("");
 
   const recording = phase === "recording";
   const clips = edit.clips;
@@ -110,6 +120,7 @@ function App() {
   }, [clickEvents, sourceTime]);
   const clickMarkers = useMemo(() => clickEvents.flatMap((event, eventIndex) =>
     eventSequenceTimes(event.t, clips).map((time, occurrence) => ({ event, eventIndex, occurrence, time }))), [clickEvents, clips]);
+  const activeSubtitle = useMemo(() => edit.subtitles.find((subtitle) => currentTime >= subtitle.start && currentTime <= subtitle.end) ?? null, [edit.subtitles, currentTime]);
 
   function markEdit(updater: (previous: EditState) => EditState) {
     setEdit((previous) => updater(previous));
@@ -120,7 +131,7 @@ function App() {
   function applyHydrated({ loaded, edit: nextEdit }: HydratedProject, forceDirty?: boolean) {
     setProject(loaded.project); setProjectName(loaded.name || "새 흙캡 프로젝트");
     setPackagePath(loaded.packagePath || ""); setPointers(smoothPointerSamples(loaded.pointers || [])); setClickEvents(loaded.clickEvents || []);
-    setEdit(nextEdit); setCurrentTime(0); playbackClipIndexRef.current = 0; setSelectedClipId(nextEdit.clips[0]?.id || "");
+    setEdit(nextEdit); setCurrentTime(0); playbackClipIndexRef.current = 0; setSelectedClipId(nextEdit.clips[0]?.id || ""); setSelectedSubtitleId("");
     const isDirty = forceDirty ?? (!loaded.saved || loaded.recoveredAutosave);
     setDirty(isDirty);
     setAutosaveState(loaded.recoveredAutosave ? "자동 복구본을 열었습니다" : loaded.saved ? "프로젝트 저장됨" : "원본 보관됨 · 프로젝트 미저장");
@@ -152,6 +163,20 @@ function App() {
   }, [project, edit, dirty, projectName]);
 
   useEffect(() => {
+    if (!project || !rendering || !isTauri()) return;
+    let cancelled = false;
+    const update = async () => {
+      try {
+        const next = await invoke<RenderProgress>("render_status", { projectDir: project.projectDir });
+        if (!cancelled) setRenderProgress(next);
+      } catch { /* render_project surfaces the final error */ }
+    };
+    void update();
+    const timer = window.setInterval(() => void update(), 300);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [project, rendering]);
+
+  useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     void getCurrentWindow().onCloseRequested((event) => {
@@ -177,6 +202,7 @@ function App() {
     for (let attempt = 0; attempt < 50; attempt += 1) {
       await new Promise((resolve) => window.setTimeout(resolve, 200));
       const next = await invoke<RecordingStatus>("recording_status");
+      if (next.error) throw new Error(next.error);
       if (next.active) return;
     }
     throw new Error("녹화 장치가 10초 안에 시작되지 않았습니다.");
@@ -192,7 +218,7 @@ function App() {
       setCapturePickerOpen(true); setStatus(captureMode === "window" ? "녹화할 창을 먼저 선택하세요." : "녹화할 영역을 먼저 선택하세요."); return;
     }
     const token = ++countdownTokenRef.current;
-    setCapturePickerOpen(false); setLastOutput(""); setPhase("countdown"); setCountdown(3);
+    setCapturePickerOpen(false); setLastOutput(""); recordingErrorRef.current = ""; setPhase("countdown"); setCountdown(3);
     setStatus(`${captureLabel(captureMode)} 녹화 준비 중 · 원본은 영상 보관함에 즉시 저장됩니다.`);
     for (let value = 3; value >= 1; value -= 1) {
       if (countdownTokenRef.current !== token) return;
@@ -213,11 +239,12 @@ function App() {
     if (stoppingRef.current || (phase !== "recording" && phase !== "stopping")) return null;
     stoppingRef.current = true; setPhase("stopping"); setStatus("녹화를 안전하게 닫고 원본을 정리하는 중…");
     try {
-      const result = await invoke<ProjectInfo>("stop_recording");
+      const result = await invoke<StopRecordingResult>("stop_recording");
       const loaded = await invoke<LoadedProject>("load_project", { projectDir: result.projectDir });
       const hydrated = hydrateProject(loaded); applyHydrated(hydrated, true); setElapsed(result.duration); setPhase("idle");
       setRecordingProjectName(defaultRecordingName());
-      setStatus(`녹화 완료 · 원본 보관됨 · 커서 ${result.pointerSamples.toLocaleString()}개 · 클릭 ${result.clicks}개`);
+      const warning = result.warning || recordingErrorRef.current;
+      setStatus(warning ? `녹화 이상 감지 · ${warning} · 저장된 ${formatTime(result.duration)} 구간은 보관했습니다.` : `녹화 완료 · 원본 보관됨 · 커서 ${result.pointerSamples.toLocaleString()}개 · 클릭 ${result.clicks}개`);
       await refreshLibrary(); const appWindow = getCurrentWindow(); await appWindow.unminimize(); await appWindow.show(); await appWindow.setFocus();
       return hydrated;
     } catch (error) { setStatus(String(error)); setPhase("idle"); return null; }
@@ -227,7 +254,7 @@ function App() {
   useEffect(() => {
     if (!recording) return;
     const timer = window.setInterval(async () => {
-      try { const next = await invoke<RecordingStatus>("recording_status"); setElapsed(next.elapsed); if (next.stopRequested) await finalizeRecording(); }
+      try { const next = await invoke<RecordingStatus>("recording_status"); setElapsed(next.elapsed); if (next.error) { recordingErrorRef.current = next.error; setStatus(`녹화 이상 감지 · ${next.error}`); } if (next.stopRequested) await finalizeRecording(); }
       catch (error) { setStatus(String(error)); }
     }, 220);
     return () => window.clearInterval(timer);
@@ -322,15 +349,37 @@ function App() {
     const [moved] = next.splice(from, 1); next.splice(to, 0, moved); markEdit((previous) => ({ ...previous, clips: next })); draggedClipRef.current = null; seek(0);
   }
 
+  function beginClipTrim(event: React.PointerEvent<HTMLSpanElement>, clip: Clip, edge: "start" | "end") {
+    event.preventDefault(); event.stopPropagation();
+    const lane = event.currentTarget.closest(".sequence-lane") as HTMLElement | null;
+    clipTrimRef.current = { clipId: clip.id, edge, startX: event.clientX, sourceStart: clip.sourceStart, sourceEnd: clip.sourceEnd, laneWidth: Math.max(1, lane?.clientWidth ?? 1), timelineDuration: Math.max(0.01, duration) };
+    event.currentTarget.setPointerCapture(event.pointerId); setSelectedClipId(clip.id);
+  }
+  function moveClipTrim(event: React.PointerEvent<HTMLSpanElement>) {
+    const drag = clipTrimRef.current; if (!drag) return;
+    event.preventDefault(); event.stopPropagation();
+    const delta = (event.clientX - drag.startX) / drag.laneWidth * drag.timelineDuration;
+    const sourceStart = drag.edge === "start" ? Math.max(0, Math.min(drag.sourceEnd - 0.12, drag.sourceStart + delta)) : drag.sourceStart;
+    const sourceEnd = drag.edge === "end" ? Math.min(project?.duration ?? drag.sourceEnd, Math.max(drag.sourceStart + 0.12, drag.sourceEnd + delta)) : drag.sourceEnd;
+    markEdit((previous) => ({ ...previous, clips: previous.clips.map((clip) => clip.id === drag.clipId ? { ...clip, sourceStart, sourceEnd } : clip) }));
+  }
+  function finishClipTrim(event: React.PointerEvent<HTMLSpanElement>) {
+    if (!clipTrimRef.current) return;
+    event.preventDefault(); event.stopPropagation(); clipTrimRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    setCurrentTime((value) => Math.min(value, duration));
+  }
+
   function addSubtitle() {
     if (!duration) return;
-    patchEdit("subtitles", [...edit.subtitles, { id: id("sub"), start: currentTime, end: Math.min(duration, currentTime + 3), text: "여기에 자막을 입력하세요" }]); setActivePanel("caption");
+    const subtitleId = id("sub");
+    patchEdit("subtitles", [...edit.subtitles, { id: subtitleId, start: currentTime, end: Math.min(duration, currentTime + 3), text: "" }]); setSelectedSubtitleId(subtitleId); setActivePanel("caption");
   }
   async function render() {
     if (!project || rendering) return;
-    setRendering(true); setStatus(`${edit.outputWidth}×${edit.outputHeight} 영상을 렌더링 중입니다. 프로젝트 저장 상태와는 별개입니다.`);
-    try { const output = await invoke<string>("render_project", { request: { projectDir: project.projectDir, edit } }); setLastOutput(output); setStatus("MP4 내보내기 완료 · 프로젝트에는 아직 저장하지 않은 변경이 남아 있을 수 있습니다."); }
-    catch (error) { setStatus(String(error)); } finally { setRendering(false); }
+    setRenderProgress({ status: "queued", percent: 0, currentFrame: 0, totalFrames: 0 }); setRendering(true); setStatus(`${edit.outputWidth}×${edit.outputHeight} 영상을 렌더링 중입니다. 편집 화면은 계속 사용할 수 있습니다.`);
+    try { const output = await invoke<string>("render_project", { request: { projectDir: project.projectDir, edit } }); setRenderProgress((previous) => ({ status: "complete", percent: 100, currentFrame: previous?.totalFrames ?? 0, totalFrames: previous?.totalFrames ?? 0, output })); setLastOutput(output); setStatus("MP4 내보내기 완료 · 프로젝트에는 아직 저장하지 않은 변경이 남아 있을 수 있습니다."); }
+    catch (error) { setRenderProgress((previous) => ({ status: "error", percent: previous?.percent ?? 0, currentFrame: previous?.currentFrame ?? 0, totalFrames: previous?.totalFrames ?? 0, message: String(error) })); setStatus(String(error)); } finally { setRendering(false); }
   }
   async function reveal(path: string) { if (isTauri()) await invoke("reveal_path", { path }); }
 
@@ -365,8 +414,9 @@ function App() {
           <button className="library-button" onClick={() => { setLibraryOpen(true); void refreshLibrary(); }}>보관함</button>
           <button className="save-button" onClick={() => void persistProject()} disabled={!project || saving}>{saving ? "저장 중…" : dirty ? "프로젝트 저장" : "저장됨"}</button>
           {recording ? <button className="record-button stop" onClick={() => void finalizeRecording()}><i /> {formatTime(elapsed)} 종료</button> : <div className="record-split"><button className="record-button" onClick={() => void startRecording()} disabled={phase !== "idle"}><i /> {phase === "starting" ? "시작 중…" : "녹화 시작"}</button><button className="target-button" aria-label="녹화 대상 선택" onClick={() => { setCapturePickerOpen((value) => !value); if (captureMode === "window") void refreshWindows(); }}>{captureLabel(captureMode)} ▾</button></div>}
-          <button className="render-button" onClick={() => void render()} disabled={!project || rendering}>{rendering ? "렌더링 중…" : "MP4 내보내기"}</button>
+          <button className="render-button" onClick={() => void render()} disabled={!project || rendering}>{rendering ? `렌더링 ${Math.round(renderProgress?.percent ?? 0)}%` : "MP4 내보내기"}</button>
         </div>
+        {rendering && <div className="render-progress" role="progressbar" aria-label="영상 렌더링 진행률" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(renderProgress?.percent ?? 0)}><i style={{ width: `${renderProgress?.percent ?? 0}%` }} /><span>{renderProgress?.status === "preparing" || renderProgress?.status === "queued" ? "렌더 준비 중" : `영상 렌더링 ${Math.round(renderProgress?.percent ?? 0)}%`}{renderProgress?.totalFrames ? ` · ${renderProgress.currentFrame.toLocaleString()} / ${renderProgress.totalFrames.toLocaleString()} 프레임` : ""}</span></div>}
         {capturePickerOpen && <CapturePicker projectName={recordingProjectName} setProjectName={setRecordingProjectName} mode={captureMode} setMode={setCaptureMode} region={region} windows={captureWindows} selectedWindowHandle={selectedWindowHandle} setSelectedWindowHandle={setSelectedWindowHandle} chooseRegion={chooseRegion} refreshWindows={refreshWindows} />}
       </header>
 
@@ -374,18 +424,18 @@ function App() {
         <nav className="toolrail" aria-label="편집 도구"><button className={activePanel === "style" ? "active" : ""} onClick={() => setActivePanel("style")}><b>◇</b><span>스타일</span></button><button className={activePanel === "motion" ? "active" : ""} onClick={() => setActivePanel("motion")}><b>⌁</b><span>움직임</span></button><button className={activePanel === "caption" ? "active" : ""} onClick={() => setActivePanel("caption")}><b>T</b><span>자막</span></button><button className={activePanel === "cut" ? "active" : ""} onClick={() => setActivePanel("cut")}><b>✂</b><span>시퀀스</span></button></nav>
         <section className="stage-column">
           <div className="stage" style={previewStyle}>
-            {mediaUrl ? <div className="preview-media" style={{ borderRadius: edit.cornerRadius, boxShadow: `0 ${Math.round(edit.shadowBlur / 2)}px ${edit.shadowBlur}px rgba(16,32,51,${edit.shadowOpacity})` }}><div className="preview-camera" style={{ transform: `scale(${zoomPreview.zoom})`, transformOrigin: `${focusPoint.left}% ${focusPoint.top}%` }}><video ref={videoRef} src={mediaUrl} onPlay={startPlaybackTicker} onPause={() => { stopPlaybackTicker(); syncPlaybackFrame(); }} onSeeked={syncPlaybackFrame} style={{ objectFit: edit.videoFit }} />{pointerPoint && currentPointer?.visible !== false && <span className={`preview-cursor ${edit.cursorStyle}`} style={{ left: `${pointerPoint.left}%`, top: `${pointerPoint.top}%`, color: edit.cursorColor, fontSize: `${28 * edit.cursorScale}px`, transform: `translate(-8%, -8%) scale(${1 / zoomPreview.zoom})` }}><CursorGlyph style={edit.cursorStyle} /></span>}{clickPoint && edit.clickStyle !== "none" && <span className={`preview-click ${edit.clickStyle}`} style={{ left: `${clickPoint.left}%`, top: `${clickPoint.top}%`, color: edit.clickColor, opacity: 1 - clickProgress, width: `${(24 + clickProgress * 58) * edit.clickSize}px`, height: `${(24 + clickProgress * 58) * edit.clickSize}px`, transform: `translate(-50%, -50%) scale(${1 / zoomPreview.zoom})` }} />}</div></div> : <div className="empty-stage"><div className="cursor-demo accent"><CursorGlyph style="accent" /></div><button onClick={() => setCapturePickerOpen(true)}>녹화 대상 고르기</button></div>}
+            {mediaUrl ? <div className="preview-media" style={{ borderRadius: edit.cornerRadius, boxShadow: `0 ${Math.round(edit.shadowBlur / 2)}px ${edit.shadowBlur}px rgba(16,32,51,${edit.shadowOpacity})` }}><div className="preview-camera" style={{ transform: `scale(${zoomPreview.zoom})`, transformOrigin: `${focusPoint.left}% ${focusPoint.top}%` }}><video ref={videoRef} src={mediaUrl} onPlay={startPlaybackTicker} onPause={() => { stopPlaybackTicker(); syncPlaybackFrame(); }} onSeeked={syncPlaybackFrame} style={{ objectFit: edit.videoFit }} />{pointerPoint && currentPointer?.visible !== false && <span className={`preview-cursor ${edit.cursorStyle}`} style={{ left: `${pointerPoint.left}%`, top: `${pointerPoint.top}%`, color: edit.cursorColor, fontSize: `${28 * edit.cursorScale}px`, transform: `translate(-8%, -8%) scale(${1 / zoomPreview.zoom})` }}><CursorGlyph style={edit.cursorStyle} /></span>}{clickPoint && edit.clickStyle !== "none" && <span className={`preview-click ${edit.clickStyle}`} style={{ left: `${clickPoint.left}%`, top: `${clickPoint.top}%`, color: edit.clickColor, opacity: 1 - clickProgress, width: `${(24 + clickProgress * 58) * edit.clickSize}px`, height: `${(24 + clickProgress * 58) * edit.clickSize}px`, transform: `translate(-50%, -50%) scale(${1 / zoomPreview.zoom})` }} />}</div>{activeSubtitle?.text.trim() && <div className="preview-subtitle" style={{ fontSize: `${Math.max(14, Math.min(34, edit.subtitleSize * 0.58))}px` }}>{activeSubtitle.text}</div>}</div> : <div className="empty-stage"><div className="cursor-demo accent"><CursorGlyph style="accent" /></div><button onClick={() => setCapturePickerOpen(true)}>녹화 대상 고르기</button></div>}
           </div>
           <div className="stage-meta"><span>{project ? `${project.width}×${project.height} 원본 → ${edit.outputWidth}×${edit.outputHeight}` : `${captureLabel(captureMode)} · 30fps`}</span><span className="status-dot" /><p>{status}</p>{project && <button onClick={() => void reveal(project.projectDir)}>원본 위치</button>}{packagePath && <button onClick={() => void reveal(packagePath)}>.heukcap 보기</button>}{lastOutput && <button onClick={() => void reveal(lastOutput)}>MP4 보기</button>}</div>
         </section>
-        <aside className="inspector"><Inspector activePanel={activePanel} edit={edit} project={project} currentTime={currentTime} duration={duration} clips={clips} selectedClipId={selectedClipId} patchEdit={patchEdit} applyCanvasPreset={applyCanvasPreset} fitCanvasToSource={fitCanvasToSource} addSubtitle={addSubtitle} splitClip={splitClip} trimSelected={trimSelected} deleteSelectedClip={deleteSelectedClip} setSelectedClipId={setSelectedClipId} seek={seek} /></aside>
+        <aside className="inspector"><Inspector activePanel={activePanel} edit={edit} project={project} currentTime={currentTime} duration={duration} clips={clips} selectedClipId={selectedClipId} selectedSubtitleId={selectedSubtitleId} patchEdit={patchEdit} applyCanvasPreset={applyCanvasPreset} fitCanvasToSource={fitCanvasToSource} addSubtitle={addSubtitle} splitClip={splitClip} trimSelected={trimSelected} deleteSelectedClip={deleteSelectedClip} setSelectedClipId={setSelectedClipId} setSelectedSubtitleId={setSelectedSubtitleId} seek={seek} /></aside>
       </section>
 
       <section className="timeline"><div className="transport"><button onClick={() => void togglePlayback()}>▶</button><b>{formatTime(currentTime)}</b><span>/ {formatTime(duration)}</span><small>{clips.length}개 클립 · 클릭 {clickMarkers.length}개</small></div><div className="tracks"><input className="scrubber" aria-label="재생 위치" type="range" min="0" max={Math.max(0.01, duration)} step="0.01" value={Math.min(currentTime, duration)} onChange={(event) => seek(Number(event.target.value))} disabled={!project} />
-        <Track label="VIDEO"><div className="sequence-lane">{clips.map((clip) => <button draggable key={clip.id} className={`sequence-clip ${selectedClipId === clip.id ? "selected" : ""}`} style={{ width: `${(clip.sourceEnd - clip.sourceStart) / Math.max(0.01, duration) * 100}%` }} onClick={() => setSelectedClipId(clip.id)} onDragStart={() => { draggedClipRef.current = clip.id; }} onDragOver={(event) => event.preventDefault()} onDrop={() => reorderClip(clip.id)}><b>{clip.label}</b><span>{formatTime(clip.sourceEnd - clip.sourceStart)}</span></button>)}</div></Track>
+        <Track label="VIDEO"><div className="sequence-lane">{clips.map((clip) => <div role="button" tabIndex={0} draggable key={clip.id} className={`sequence-clip ${selectedClipId === clip.id ? "selected" : ""}`} style={{ width: `${(clip.sourceEnd - clip.sourceStart) / Math.max(0.01, duration) * 100}%` }} onClick={() => setSelectedClipId(clip.id)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setSelectedClipId(clip.id); }} onDragStart={() => { draggedClipRef.current = clip.id; }} onDragOver={(event) => event.preventDefault()} onDrop={() => reorderClip(clip.id)}><span draggable={false} className="clip-trim-handle left" role="slider" aria-label={`${clip.label} 시작점 조절`} onPointerDown={(event) => beginClipTrim(event, clip, "start")} onPointerMove={moveClipTrim} onPointerUp={finishClipTrim} onPointerCancel={finishClipTrim} /><b>{clip.label}</b><span className="clip-duration">{formatTime(clip.sourceEnd - clip.sourceStart)}</span><span draggable={false} className="clip-trim-handle right" role="slider" aria-label={`${clip.label} 끝점 조절`} onPointerDown={(event) => beginClipTrim(event, clip, "end")} onPointerMove={moveClipTrim} onPointerUp={finishClipTrim} onPointerCancel={finishClipTrim} /></div>)}</div></Track>
         <Track label="CLICK">{clickMarkers.map((marker) => <button key={`${marker.eventIndex}-${marker.occurrence}`} className="click-marker" style={{ left: `${marker.time / Math.max(0.01, duration) * 100}%` }} title={`${formatTime(marker.time)} 클릭`} onClick={() => seek(marker.time)} />)}</Track>
         <Track label="ZOOM">{edit.autoZoom && clickMarkers.map((marker) => { const start = Math.max(0, marker.time - edit.zoomInDuration * 0.3), length = edit.zoomInDuration + edit.zoomHoldDuration + edit.zoomOutDuration; return <button key={`${marker.eventIndex}-${marker.occurrence}`} className="zoom-block" style={{ left: `${start / Math.max(0.01, duration) * 100}%`, width: `${length / Math.max(0.01, duration) * 100}%` }} onClick={() => seek(marker.time)}>ZOOM</button>; })}</Track>
-        <Track label="TEXT">{edit.subtitles.map((subtitle) => <div key={subtitle.id} className="caption-block" style={{ left: `${subtitle.start / Math.max(0.01, duration) * 100}%`, width: `${(subtitle.end - subtitle.start) / Math.max(0.01, duration) * 100}%` }}>{subtitle.text}</div>)}</Track>
+        <Track label="TEXT">{edit.subtitles.map((subtitle) => <button key={subtitle.id} className={`caption-block ${selectedSubtitleId === subtitle.id ? "selected" : ""}`} style={{ left: `${subtitle.start / Math.max(0.01, duration) * 100}%`, width: `${(subtitle.end - subtitle.start) / Math.max(0.01, duration) * 100}%` }} onClick={() => { setSelectedSubtitleId(subtitle.id); setActivePanel("caption"); seek(subtitle.start); }}>{subtitle.text || "새 자막"}</button>)}</Track>
       </div></section>
 
       {(phase === "countdown" || phase === "starting") && <div className="countdown-overlay"><div className="countdown-card"><span className="countdown-kicker">{captureLabel(captureMode)} 녹화</span><b>{phase === "starting" ? "●" : countdown}</b><h2>{phase === "starting" ? "녹화를 시작하고 있습니다" : "곧 녹화를 시작합니다"}</h2><p>원본 영상은 시작 즉시 영상 보관함에 기록됩니다.</p>{phase === "countdown" && <button onClick={cancelCountdown}>취소</button>}</div></div>}
@@ -400,13 +450,13 @@ function CapturePicker({ projectName, setProjectName, mode, setMode, region, win
   return <div className="capture-picker"><div className="capture-picker-head"><b>새 녹화 설정</b><span>다음 녹화에 적용</span></div><label className="capture-name"><span>프로젝트명</span><input value={projectName} maxLength={80} autoFocus onChange={(event) => setProjectName(event.target.value)} onKeyDown={(event) => event.stopPropagation()} /></label><div className="capture-mode-grid">{(["full", "region", "window"] as CaptureMode[]).map((item) => <button key={item} className={mode === item ? "active" : ""} onClick={() => { setMode(item); if (item === "window") void refreshWindows(); }}><i>{item === "full" ? "▣" : item === "region" ? "⌗" : "▤"}</i><span>{captureLabel(item)}</span></button>)}</div>{mode === "region" && <button className="picker-action" onClick={() => void chooseRegion()}>{region ? `${region.width}×${region.height} 영역 다시 선택` : "화면에서 드래그 선택"}</button>}{mode === "window" && <><select value={selectedWindowHandle ?? ""} onChange={(event) => setSelectedWindowHandle(Number(event.target.value))}><option value="">창을 선택하세요</option>{windows.map((item) => <option key={item.handle} value={item.handle}>{item.title} · {item.width}×{item.height}</option>)}</select><button className="picker-refresh" onClick={() => void refreshWindows()}>창 목록 새로고침</button></>}<div className="capture-storage-note"><b>원본 자동 보관</b><span>녹화 즉시 `Videos/흙캡/Projects`에 MKV로 기록됩니다.</span></div></div>;
 }
 
-type InspectorProps = { activePanel: "style" | "motion" | "caption" | "cut"; edit: EditState; project: ProjectInfo | null; currentTime: number; duration: number; clips: Clip[]; selectedClipId: string; patchEdit: <K extends keyof EditState>(key: K, value: EditState[K]) => void; applyCanvasPreset: (preset: CanvasPreset) => void; fitCanvasToSource: () => void; addSubtitle: () => void; splitClip: () => void; trimSelected: (edge: "start" | "end") => void; deleteSelectedClip: () => void; setSelectedClipId: (id: string) => void; seek: (time: number) => void };
+type InspectorProps = { activePanel: "style" | "motion" | "caption" | "cut"; edit: EditState; project: ProjectInfo | null; currentTime: number; duration: number; clips: Clip[]; selectedClipId: string; selectedSubtitleId: string; patchEdit: <K extends keyof EditState>(key: K, value: EditState[K]) => void; applyCanvasPreset: (preset: CanvasPreset) => void; fitCanvasToSource: () => void; addSubtitle: () => void; splitClip: () => void; trimSelected: (edge: "start" | "end") => void; deleteSelectedClip: () => void; setSelectedClipId: (id: string) => void; setSelectedSubtitleId: (id: string) => void; seek: (time: number) => void };
 function Inspector(props: InspectorProps) {
   const { activePanel, edit, project, currentTime, clips, selectedClipId, patchEdit } = props;
   if (activePanel === "style") return <><PanelTitle eyebrow="FRAME" title="화면 스타일" description="출력 비율과 프레임을 조정합니다." /><label className="select-control"><span><b>출력 화면</b><em>{edit.outputWidth} × {edit.outputHeight}</em></span><select value={edit.canvasPreset} onChange={(event) => props.applyCanvasPreset(event.target.value as CanvasPreset)}><option value="source">원본 화면 비율</option><option value="wide">가로 16:9 · 1920×1080</option><option value="vertical">세로 9:16 · 1080×1920</option><option value="square">정사각형 · 1080×1080</option><option value="classic">클래식 4:3 · 1440×1080</option></select></label><div className="fit-control"><span><b>영상 맞춤</b><em>{edit.videoFit === "contain" ? "전체 표시" : "화면 채우기"}</em></span><div className="segmented"><button className={edit.videoFit === "contain" ? "active" : ""} onClick={() => patchEdit("videoFit", "contain")}>전체 표시</button><button className={edit.videoFit === "cover" ? "active" : ""} onClick={() => patchEdit("videoFit", "cover")}>화면 채우기</button></div></div><button className="wide-action subtle" onClick={props.fitCanvasToSource} disabled={!project}>원본 화면과 딱 맞추기</button><Control label="화면 여백" value={`${Math.round(edit.padding * 100)}%`}><input type="range" min="0" max="0.2" step="0.005" value={edit.padding} onChange={(event) => patchEdit("padding", Number(event.target.value))} /></Control><Control label="모서리 라운딩" value={`${edit.cornerRadius}px`}><input type="range" min="0" max="80" value={edit.cornerRadius} onChange={(event) => patchEdit("cornerRadius", Number(event.target.value))} /></Control><Control label="그림자 흐림" value={`${edit.shadowBlur}px`}><input type="range" min="0" max="100" value={edit.shadowBlur} onChange={(event) => patchEdit("shadowBlur", Number(event.target.value))} /></Control><Control label="그림자 농도" value={`${Math.round(edit.shadowOpacity * 100)}%`}><input type="range" min="0" max="0.8" step="0.01" value={edit.shadowOpacity} onChange={(event) => patchEdit("shadowOpacity", Number(event.target.value))} /></Control><div className="color-pair"><label>배경 시작<input type="color" value={edit.backgroundA} onChange={(event) => patchEdit("backgroundA", event.target.value)} /></label><label>배경 끝<input type="color" value={edit.backgroundB} onChange={(event) => patchEdit("backgroundB", event.target.value)} /></label></div></>;
   if (activePanel === "motion") return <><PanelTitle eyebrow="MOTION" title="클릭과 커서" description="편집 미리보기와 결과물에 동일하게 적용됩니다." /><label className="toggle-row"><span><b>스마트 자동 줌</b><small>클릭 지점으로 카메라 이동</small></span><input type="checkbox" checked={edit.autoZoom} onChange={(event) => patchEdit("autoZoom", event.target.checked)} /></label><Control label="확대 배율" value={`${edit.zoomLevel.toFixed(2)}×`}><input type="range" min="1.1" max="2.2" step="0.01" value={edit.zoomLevel} onChange={(event) => patchEdit("zoomLevel", Number(event.target.value))} /></Control><div className="section-label">줌 타이밍</div><Control label="진입 속도" value={`${edit.zoomInDuration.toFixed(2)}초`}><input type="range" min="0.15" max="1.2" step="0.05" value={edit.zoomInDuration} onChange={(event) => patchEdit("zoomInDuration", Number(event.target.value))} /></Control><Control label="머무는 시간" value={`${edit.zoomHoldDuration.toFixed(2)}초`}><input type="range" min="0.3" max="3" step="0.05" value={edit.zoomHoldDuration} onChange={(event) => patchEdit("zoomHoldDuration", Number(event.target.value))} /></Control><Control label="복귀 속도" value={`${edit.zoomOutDuration.toFixed(2)}초`}><input type="range" min="0.2" max="1.5" step="0.05" value={edit.zoomOutDuration} onChange={(event) => patchEdit("zoomOutDuration", Number(event.target.value))} /></Control><div className="section-label">커서 스타일</div><div className="preset-grid cursor-presets">{cursorChoices.map((choice) => <button key={choice.value} className={`preset-option ${edit.cursorStyle === choice.value ? "active" : ""}`} onClick={() => patchEdit("cursorStyle", choice.value)}><i className={`cursor-swatch ${choice.value}`} style={choice.value === "accent" || choice.value === "dot" ? { color: edit.cursorColor } : undefined}>{choice.glyph}</i><span>{choice.label}</span></button>)}</div><Control label="커서 크기" value={`${edit.cursorScale.toFixed(2)}×`}><input type="range" min="0.7" max="2" step="0.01" value={edit.cursorScale} onChange={(event) => patchEdit("cursorScale", Number(event.target.value))} /></Control><label className="single-color">커서 강조색<input type="color" value={edit.cursorColor} onChange={(event) => patchEdit("cursorColor", event.target.value)} /></label><div className="section-label">클릭 애니메이션</div><div className="preset-grid click-presets">{clickChoices.map((choice) => <button key={choice.value} className={`preset-option ${edit.clickStyle === choice.value ? "active" : ""}`} onClick={() => patchEdit("clickStyle", choice.value)}><i className={`click-swatch ${choice.value}`} style={{ color: edit.clickColor }}>{choice.glyph}</i><span>{choice.label}</span></button>)}</div><Control label="클릭 효과 크기" value={`${edit.clickSize.toFixed(2)}×`}><input type="range" min="0.6" max="1.8" step="0.05" value={edit.clickSize} onChange={(event) => patchEdit("clickSize", Number(event.target.value))} /></Control><label className="single-color">클릭 효과색<input type="color" value={edit.clickColor} onChange={(event) => patchEdit("clickColor", event.target.value)} /></label></>;
-  if (activePanel === "caption") return <><PanelTitle eyebrow="CAPTIONS" title="자막" description="시퀀스 재생헤드 위치에 자막을 추가합니다." /><button className="wide-action" onClick={props.addSubtitle} disabled={!project}>+ {formatTime(currentTime)}에 자막 추가</button><Control label="자막 크기" value={`${edit.subtitleSize}px`}><input type="range" min="24" max="64" value={edit.subtitleSize} onChange={(event) => patchEdit("subtitleSize", Number(event.target.value))} /></Control><div className="item-list">{edit.subtitles.map((subtitle) => <div className="edit-item" key={subtitle.id}><textarea value={subtitle.text} onChange={(event) => patchEdit("subtitles", edit.subtitles.map((item) => item.id === subtitle.id ? { ...item, text: event.target.value } : item))} /><TimeFields start={subtitle.start} end={subtitle.end} onChange={(start, end) => patchEdit("subtitles", edit.subtitles.map((item) => item.id === subtitle.id ? { ...item, start, end } : item))} /><button className="remove" onClick={() => patchEdit("subtitles", edit.subtitles.filter((item) => item.id !== subtitle.id))}>삭제</button></div>)}{!edit.subtitles.length && <div className="empty-list">아직 자막이 없습니다.</div>}</div></>;
-  return <><PanelTitle eyebrow="SEQUENCE" title="클립 편집" description="재생헤드에서 자르고 클립을 드래그해 순서를 바꿉니다." /><div className="sequence-actions"><button onClick={props.splitClip} disabled={!project}>재생헤드에서 분할</button><button onClick={() => props.trimSelected("start")} disabled={!selectedClipId}>앞부분을 여기까지 자르기</button><button onClick={() => props.trimSelected("end")} disabled={!selectedClipId}>뒷부분을 여기부터 자르기</button><button className="danger" onClick={props.deleteSelectedClip} disabled={clips.length <= 1}>선택 클립 삭제</button></div><div className="info-card">타임라인의 클립을 눌러 선택하고 드래그해 순서를 바꿀 수 있습니다. 숫자를 입력하지 않아도 분할·트림·재배치가 됩니다.</div><div className="clip-list">{clips.map((clip, index) => <button key={clip.id} className={selectedClipId === clip.id ? "active" : ""} onClick={() => { props.setSelectedClipId(clip.id); props.seek(clips.slice(0, index).reduce((sum, item) => sum + item.sourceEnd - item.sourceStart, 0)); }}><b>{index + 1}. {clip.label}</b><span>{formatTime(clip.sourceEnd - clip.sourceStart)}</span></button>)}</div></>;
+  if (activePanel === "caption") return <><PanelTitle eyebrow="CAPTIONS" title="자막" description="추가하면 바로 입력되고, 타임라인 자막을 누르면 해당 위치로 이동합니다." /><button className="wide-action" onClick={props.addSubtitle} disabled={!project}>+ {formatTime(currentTime)}에 자막 추가</button><Control label="자막 크기" value={`${edit.subtitleSize}px`}><input type="range" min="24" max="64" value={edit.subtitleSize} onChange={(event) => patchEdit("subtitleSize", Number(event.target.value))} /></Control><div className="item-list">{edit.subtitles.map((subtitle) => <div className={`edit-item ${props.selectedSubtitleId === subtitle.id ? "selected" : ""}`} key={subtitle.id} onClick={() => props.setSelectedSubtitleId(subtitle.id)}><textarea aria-label="자막 내용" autoFocus={props.selectedSubtitleId === subtitle.id} placeholder="자막을 입력하세요" value={subtitle.text} onFocus={() => props.setSelectedSubtitleId(subtitle.id)} onChange={(event) => patchEdit("subtitles", edit.subtitles.map((item) => item.id === subtitle.id ? { ...item, text: event.target.value } : item))} /><div className="caption-quick-actions"><button onClick={() => { props.setSelectedSubtitleId(subtitle.id); props.seek(subtitle.start); }}>▶ 시작으로 이동</button><button onClick={() => patchEdit("subtitles", edit.subtitles.map((item) => item.id === subtitle.id ? { ...item, start: Math.max(0, Math.min(currentTime, item.end - 0.1)) } : item))}>시작 = 현재</button><button onClick={() => patchEdit("subtitles", edit.subtitles.map((item) => item.id === subtitle.id ? { ...item, end: Math.min(props.duration, Math.max(currentTime, item.start + 0.1)) } : item))}>끝 = 현재</button></div><TimeFields start={subtitle.start} end={subtitle.end} onChange={(start, end) => { const safeStart = Math.max(0, Math.min(start, props.duration - 0.1)); const safeEnd = Math.min(props.duration, Math.max(end, safeStart + 0.1)); patchEdit("subtitles", edit.subtitles.map((item) => item.id === subtitle.id ? { ...item, start: safeStart, end: safeEnd } : item)); }} /><button className="remove" onClick={() => { patchEdit("subtitles", edit.subtitles.filter((item) => item.id !== subtitle.id)); if (props.selectedSubtitleId === subtitle.id) props.setSelectedSubtitleId(""); }}>삭제</button></div>)}{!edit.subtitles.length && <div className="empty-list">아직 자막이 없습니다.</div>}</div></>;
+  return <><PanelTitle eyebrow="SEQUENCE" title="클립 편집" description="재생헤드에서 자르거나 클립 양끝 손잡이를 직접 당겨 조절합니다." /><div className="sequence-actions"><button onClick={props.splitClip} disabled={!project}>재생헤드에서 분할</button><button onClick={() => props.trimSelected("start")} disabled={!selectedClipId}>앞부분을 여기까지 자르기</button><button onClick={() => props.trimSelected("end")} disabled={!selectedClipId}>뒷부분을 여기부터 자르기</button><button className="danger" onClick={props.deleteSelectedClip} disabled={clips.length <= 1}>선택 클립 삭제</button></div><div className="info-card">클립 가운데를 드래그하면 순서를 바꾸고, 양끝의 연두색 손잡이를 당기면 시작점과 끝점을 바로 조절할 수 있습니다.</div><div className="clip-list">{clips.map((clip, index) => <button key={clip.id} className={selectedClipId === clip.id ? "active" : ""} onClick={() => { props.setSelectedClipId(clip.id); props.seek(clips.slice(0, index).reduce((sum, item) => sum + item.sourceEnd - item.sourceStart, 0)); }}><b>{index + 1}. {clip.label}</b><span>{formatTime(clip.sourceEnd - clip.sourceStart)}</span></button>)}</div></>;
 }
 
 function LibraryModal({ projects, close, openProject, reveal }: { projects: ProjectSummary[]; close: () => void; openProject: (item: ProjectSummary) => Promise<void>; reveal: (path: string) => Promise<void> }) {

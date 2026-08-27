@@ -75,6 +75,7 @@ pub struct StopResult {
     height: i32,
     pointer_samples: usize,
     clicks: usize,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +84,7 @@ pub struct RecordingStatus {
     active: bool,
     stop_requested: bool,
     elapsed: f64,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +127,7 @@ pub struct SaveProjectRequest {
 
 struct RecordingSession {
     project_dir: PathBuf,
+    segment_dir: PathBuf,
     project_name: String,
     capture_mode: String,
     child: Child,
@@ -139,6 +142,8 @@ struct RecordingSession {
     stop_requested: Arc<AtomicBool>,
     ffmpeg_stdin: Arc<Mutex<Option<ChildStdin>>>,
     tracker: Option<thread::JoinHandle<()>>,
+    ended_elapsed: Option<f64>,
+    failure: Option<String>,
 }
 
 #[derive(Default)]
@@ -200,6 +205,96 @@ fn find_ffmpeg() -> Result<String, String> {
         Ok("ffmpeg".to_string())
     } else {
         Err("FFmpeg 실행에 실패했습니다.".to_string())
+    }
+}
+
+fn probe_media_duration(path: &Path) -> Result<f64, String> {
+    let output = hidden_command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("원본 영상 길이 확인 실패: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "원본 영상 길이 확인 실패: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .map_err(|error| format!("원본 영상 길이를 읽지 못했습니다: {error}"))
+}
+
+fn recording_segments(segment_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut segments = fs::read_dir(segment_dir)
+        .map_err(|error| format!("녹화 조각을 읽지 못했습니다: {error}"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(OsStr::to_str) == Some("mkv"))
+        .collect::<Vec<_>>();
+    segments.sort();
+    if segments.is_empty() {
+        Err("저장된 녹화 조각이 없습니다.".to_string())
+    } else {
+        Ok(segments)
+    }
+}
+
+fn consolidate_recording_segments(
+    segment_dir: &Path,
+    output_path: &Path,
+    log_path: &Path,
+) -> Result<(), String> {
+    let segments = recording_segments(segment_dir)?;
+    let concat_path = segment_dir.join("segments.txt");
+    let concat_body = segments
+        .iter()
+        .filter_map(|path| path.file_name().and_then(OsStr::to_str))
+        .map(|name| format!("file '{name}'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&concat_path, concat_body).map_err(|error| error.to_string())?;
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|error| error.to_string())?;
+    let status = hidden_command("ffmpeg")
+        .current_dir(segment_dir)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            "segments.txt",
+            "-c",
+            "copy",
+        ])
+        .arg(output_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .status()
+        .map_err(|error| format!("녹화 조각 병합 실패: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "녹화 조각 병합에 실패했습니다. 조각 원본은 {}에 남아 있습니다.",
+            segment_dir.display()
+        ))
     }
 }
 
@@ -449,7 +544,11 @@ fn start_recording(
         .unwrap_or_else(|| format!("흙캡 녹화 {}", Local::now().format("%m-%d %H:%M")));
     fs::create_dir_all(project_dir.join("media")).map_err(|e| e.to_string())?;
     fs::create_dir_all(project_dir.join("events")).map_err(|e| e.to_string())?;
-    let raw_path = project_dir.join("media").join("screen.mkv");
+    fs::create_dir_all(project_dir.join("logs")).map_err(|e| e.to_string())?;
+    let segment_dir = project_dir.join("media").join("segments");
+    fs::create_dir_all(&segment_dir).map_err(|e| e.to_string())?;
+    let segment_pattern = segment_dir.join("screen_%05d.mkv");
+    let recording_log_path = project_dir.join("logs").join("recording-ffmpeg.log");
     let selected = target.unwrap_or(CaptureTarget {
         mode: "full".to_string(),
         title: None,
@@ -509,6 +608,8 @@ fn start_recording(
             .args(["-offset_y", &origin_y.to_string()])
             .args(["-video_size", &format!("{width}x{height}")]);
     }
+    let recording_log = fs::File::create(&recording_log_path)
+        .map_err(|e| format!("녹화 오류 로그를 만들지 못했습니다: {e}"))?;
     let mut child = command
         .args(["-i", &input])
         .args([
@@ -523,11 +624,21 @@ fn start_recording(
             "18",
             "-pix_fmt",
             "yuv420p",
+            "-force_key_frames",
+            "expr:gte(t,n_forced*60)",
+            "-f",
+            "segment",
+            "-segment_time",
+            "60",
+            "-reset_timestamps",
+            "1",
+            "-segment_format",
+            "matroska",
         ])
-        .arg(&raw_path)
+        .arg(&segment_pattern)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(recording_log))
         .spawn()
         .map_err(|e| format!("화면 녹화 시작 실패: {e}"))?;
     let ffmpeg_stdin = Arc::new(Mutex::new(child.stdin.take()));
@@ -553,6 +664,7 @@ fn start_recording(
 
     *guard = Some(RecordingSession {
         project_dir: project_dir.clone(),
+        segment_dir,
         project_name,
         capture_mode: capture_mode.clone(),
         child,
@@ -567,6 +679,8 @@ fn start_recording(
         stop_requested,
         ffmpeg_stdin,
         tracker: Some(tracker),
+        ended_elapsed: None,
+        failure: None,
     });
     drop(guard);
     if let Err(error) = show_recording_indicator(&app) {
@@ -585,23 +699,66 @@ fn start_recording(
 
 #[tauri::command]
 fn recording_status(state: tauri::State<'_, RecorderState>) -> RecordingStatus {
-    let Ok(guard) = state.0.lock() else {
+    let Ok(mut guard) = state.0.lock() else {
         return RecordingStatus {
             active: false,
             stop_requested: false,
             elapsed: 0.0,
+            error: Some("녹화 상태를 확인하지 못했습니다.".to_string()),
         };
     };
-    match guard.as_ref() {
-        Some(session) => RecordingStatus {
-            active: true,
-            stop_requested: session.stop_requested.load(Ordering::Relaxed),
-            elapsed: session.started.elapsed().as_secs_f64(),
-        },
+    match guard.as_mut() {
+        Some(session) => {
+            let requested = session.stop_requested.load(Ordering::Relaxed);
+            match session.child.try_wait() {
+                Ok(None) => RecordingStatus {
+                    active: true,
+                    stop_requested: requested,
+                    elapsed: session
+                        .ended_elapsed
+                        .unwrap_or_else(|| session.started.elapsed().as_secs_f64()),
+                    error: session.failure.clone(),
+                },
+                Ok(Some(status)) => {
+                    let elapsed = *session
+                        .ended_elapsed
+                        .get_or_insert_with(|| session.started.elapsed().as_secs_f64());
+                    session.running.store(false, Ordering::Relaxed);
+                    if !requested && session.failure.is_none() {
+                        session.failure = Some(format!(
+                            "화면 녹화기가 {elapsed:.1}초에 예기치 않게 종료됐습니다 (종료 코드 {}). 저장된 구간을 복구합니다.",
+                            status.code().map_or_else(|| "없음".to_string(), |code| code.to_string())
+                        ));
+                        session.stop_requested.store(true, Ordering::Relaxed);
+                    }
+                    RecordingStatus {
+                        active: false,
+                        stop_requested: session.stop_requested.load(Ordering::Relaxed),
+                        elapsed,
+                        error: session.failure.clone(),
+                    }
+                }
+                Err(error) => {
+                    let elapsed = *session
+                        .ended_elapsed
+                        .get_or_insert_with(|| session.started.elapsed().as_secs_f64());
+                    session.running.store(false, Ordering::Relaxed);
+                    session.stop_requested.store(true, Ordering::Relaxed);
+                    session.failure = Some(format!("화면 녹화기 상태 확인 실패: {error}"));
+                    RecordingStatus {
+                        active: false,
+                        stop_requested: true,
+                        elapsed,
+                        error: session.failure.clone(),
+                    }
+                }
+            }
+        }
         None => RecordingStatus {
             active: false,
             stop_requested: false,
             elapsed: 0.0,
+            error: None,
         },
     }
 }
@@ -650,7 +807,9 @@ fn stop_recording(
             .ok_or_else(|| "녹화 중이 아닙니다.".to_string())?
     };
     close_recording_indicator(&app);
-    let duration = session.started.elapsed().as_secs_f64();
+    let observed_elapsed = session
+        .ended_elapsed
+        .unwrap_or_else(|| session.started.elapsed().as_secs_f64());
     session.running.store(false, Ordering::Relaxed);
     if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
         if let Some(mut stdin) = stdin_guard.take() {
@@ -662,16 +821,22 @@ fn stop_recording(
     if let Some(tracker) = session.tracker.take() {
         let _ = tracker.join();
     }
-    if !status.success() {
-        return Err("녹화 프로세스가 정상적으로 종료되지 않았습니다.".to_string());
+    let mut warning = session.failure.clone();
+    if !status.success() && warning.is_none() {
+        warning = Some(format!(
+            "화면 녹화기가 정상 종료되지 않았습니다 (종료 코드 {}). 저장된 구간을 복구했습니다.",
+            status
+                .code()
+                .map_or_else(|| "없음".to_string(), |code| code.to_string())
+        ));
     }
 
-    let pointer = session
+    let mut pointer = session
         .pointer
         .lock()
         .map_err(|_| "커서 데이터 잠금 오류".to_string())?
         .clone();
-    let clicks = session
+    let mut clicks = session
         .clicks
         .lock()
         .map_err(|_| "클릭 데이터 잠금 오류".to_string())?
@@ -686,19 +851,54 @@ fn stop_recording(
         serde_json::to_vec(&clicks).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-
     let raw_path = session.project_dir.join("media").join("screen.mkv");
     let preview_path = session.project_dir.join("media").join("screen.mp4");
+    let recording_log_path = session
+        .project_dir
+        .join("logs")
+        .join("recording-ffmpeg.log");
+    consolidate_recording_segments(&session.segment_dir, &raw_path, &recording_log_path)?;
+    let remux_log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&recording_log_path)
+        .map_err(|error| error.to_string())?;
     let remux = hidden_command("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(&raw_path)
         .args(["-c", "copy", "-movflags", "+faststart"])
         .arg(&preview_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(remux_log))
         .status()
         .map_err(|e| format!("미리보기 MP4 생성 실패: {e}"))?;
     if !remux.success() {
-        return Err("미리보기 MP4 생성에 실패했습니다.".to_string());
+        return Err(format!(
+            "미리보기 MP4 생성에 실패했습니다. 원본 MKV와 녹화 조각은 {}에 남아 있습니다.",
+            session.project_dir.join("media").display()
+        ));
     }
+    let duration = probe_media_duration(&preview_path)?;
+    if duration <= 0.0 {
+        return Err("실제 녹화 영상 길이가 0초입니다.".to_string());
+    }
+    pointer.retain(|sample| sample.t <= duration + 0.05);
+    clicks.retain(|event| event.t <= duration + 0.05);
+    if (observed_elapsed - duration).abs() > 2.0 && warning.is_none() {
+        warning = Some(format!(
+            "화면 기록 길이({duration:.1}초)와 녹화 타이머({observed_elapsed:.1}초)가 달라 실제 영상 길이로 저장했습니다."
+        ));
+    }
+    fs::write(
+        session.project_dir.join("events").join("pointer.json"),
+        serde_json::to_vec(&pointer).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        session.project_dir.join("events").join("clicks.json"),
+        serde_json::to_vec(&clicks).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     let media_path = preview_path;
     let now = Local::now();
     let manifest = json!({
@@ -720,6 +920,9 @@ fn stop_recording(
         serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if warning.is_none() {
+        let _ = fs::remove_dir_all(&session.segment_dir);
+    }
 
     Ok(StopResult {
         project_dir: session.project_dir.to_string_lossy().to_string(),
@@ -729,6 +932,7 @@ fn stop_recording(
         height: session.height,
         pointer_samples: pointer.len(),
         clicks: clicks.len(),
+        warning,
     })
 }
 
@@ -837,11 +1041,19 @@ fn project_payload(project_dir: &Path) -> Result<Value, String> {
         .and_then(Value::as_str)
         .unwrap_or("media/screen.mp4");
     let media_path = project_dir.join(media_name);
+    let reported_duration = capture
+        .get("duration")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let effective_duration = probe_media_duration(&media_path)
+        .ok()
+        .filter(|duration| *duration > 0.0)
+        .unwrap_or(reported_duration);
     Ok(json!({
         "project": {
             "projectDir": project_dir.to_string_lossy(),
             "mediaPath": media_path.to_string_lossy(),
-            "duration": capture.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+            "duration": effective_duration,
             "width": capture.get("width").and_then(Value::as_i64).unwrap_or(0),
             "height": capture.get("height").and_then(Value::as_i64).unwrap_or(0),
             "pointerSamples": pointers.as_array().map(Vec::len).unwrap_or(0),
@@ -999,33 +1211,82 @@ fn save_project(app: tauri::AppHandle, request: SaveProjectRequest) -> Result<St
     Ok(package_path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-fn render_project(app: tauri::AppHandle, request: RenderRequest) -> Result<String, String> {
+fn render_project_blocking(
+    app: tauri::AppHandle,
+    request: RenderRequest,
+) -> Result<String, String> {
     let project_dir = checked_project_dir(&request.project_dir)?;
-    let render_edit = project_dir.join("edit.render.json");
+    let progress_path = project_dir.join("render.progress.json");
     fs::write(
-        &render_edit,
-        serde_json::to_vec_pretty(&request.edit).map_err(|e| e.to_string())?,
+        &progress_path,
+        serde_json::to_vec(&json!({
+            "status": "queued", "percent": 0.0, "currentFrame": 0,
+            "totalFrames": 0, "message": "렌더 작업을 시작합니다.", "output": ""
+        }))
+        .map_err(|error| error.to_string())?,
     )
-    .map_err(|e| e.to_string())?;
-    let output = hidden_command("python")
-        .arg(renderer_script(&app)?)
-        .arg(&project_dir)
-        .arg(&render_edit)
-        .output()
-        .map_err(|e| format!("렌더러 실행 실패: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "렌더 실패: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    .map_err(|error| error.to_string())?;
+    let render_edit = project_dir.join("edit.render.json");
+    let result = (|| -> Result<String, String> {
+        fs::write(
+            &render_edit,
+            serde_json::to_vec_pretty(&request.edit).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let output = hidden_command("python")
+            .arg(renderer_script(&app)?)
+            .arg(&project_dir)
+            .arg(&render_edit)
+            .output()
+            .map_err(|e| format!("렌더러 실행 실패: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "렌더 실패: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Err("렌더 결과 경로가 비어 있습니다.".to_string())
+        } else {
+            Ok(path)
+        }
+    })();
+    if let Err(error) = &result {
+        let previous = read_json_value(&progress_path, json!({}));
+        let _ = fs::write(
+            &progress_path,
+            serde_json::to_vec(&json!({
+                "status": "error",
+                "percent": previous.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
+                "currentFrame": previous.get("currentFrame").and_then(Value::as_u64).unwrap_or(0),
+                "totalFrames": previous.get("totalFrames").and_then(Value::as_u64).unwrap_or(0),
+                "message": error,
+                "output": ""
+            }))
+            .unwrap_or_default(),
+        );
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if path.is_empty() {
-        Err("렌더 결과 경로가 비어 있습니다.".to_string())
-    } else {
-        Ok(path)
-    }
+    result
+}
+
+#[tauri::command]
+async fn render_project(app: tauri::AppHandle, request: RenderRequest) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || render_project_blocking(app, request))
+        .await
+        .map_err(|error| format!("렌더 작업 스레드 오류: {error}"))?
+}
+
+#[tauri::command]
+fn render_status(project_dir: String) -> Result<Value, String> {
+    let project_dir = checked_project_dir(&project_dir)?;
+    Ok(read_json_value(
+        &project_dir.join("render.progress.json"),
+        json!({
+            "status": "queued", "percent": 0.0, "currentFrame": 0,
+            "totalFrames": 0, "message": "렌더 작업을 기다리고 있습니다.", "output": ""
+        }),
+    ))
 }
 
 #[tauri::command]
@@ -1043,6 +1304,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecorderState::default())
+        .setup(|app| {
+            close_recording_indicator(app.handle());
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 if let Some(indicator) = window
@@ -1065,6 +1330,7 @@ pub fn run() {
             autosave_project,
             save_project,
             render_project,
+            render_status,
             reveal_path
         ])
         .run(tauri::generate_context!())

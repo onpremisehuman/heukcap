@@ -6,6 +6,7 @@ from __future__ import annotations
 import bisect
 import json
 import math
+import os
 import subprocess
 import sys
 from datetime import datetime
@@ -20,6 +21,28 @@ def read_json(path: Path, fallback):
     if not path.exists():
         return fallback
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_render_progress(
+    path: Path,
+    status: str,
+    current_frame: int = 0,
+    total_frames: int = 0,
+    message: str = "",
+    output: str = "",
+) -> None:
+    percent = 0.0 if total_frames <= 0 else min(100.0, current_frame / total_frames * 100.0)
+    payload = {
+        "status": status,
+        "percent": 100.0 if status == "complete" else percent,
+        "currentFrame": current_frame,
+        "totalFrames": total_frames,
+        "message": message,
+        "output": output,
+    }
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def color_bgr(value: str) -> np.ndarray:
@@ -404,6 +427,8 @@ def draw_subtitle(frame: np.ndarray, subtitle: dict, font_size: int) -> np.ndarr
 
 
 def render(project_dir: Path, edit_path: Path | None = None) -> Path:
+    progress_path = project_dir / "render.progress.json"
+    write_render_progress(progress_path, "preparing", message="원본과 편집 정보를 준비하고 있습니다.")
     manifest = read_json(project_dir / "project.json", {})
     edit = read_json(edit_path or project_dir / "edit.json", {})
     screen_path = project_dir / manifest.get("media", {}).get("screen", "media/screen.mkv")
@@ -518,7 +543,11 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
         raise RuntimeError("Could not open encoder pipe")
 
     output_frames = max(1, int(math.floor(output_duration * output_fps)))
+    write_render_progress(progress_path, "rendering", total_frames=output_frames)
     last_source_frame = -2
+    written_frames = 0
+    frame_error = ""
+    progress_interval = max(1, int(round(output_fps / 3.0)))
     try:
         for output_index in range(output_frames):
             output_time = output_index / output_fps
@@ -528,6 +557,7 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, source_index)
             ok, frame = cap.read()
             if not ok:
+                frame_error = f"원본 영상의 {source_time:.2f}초 프레임을 읽지 못했습니다."
                 break
             last_source_frame = source_index
 
@@ -568,12 +598,18 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
             if subtitle:
                 canvas = draw_subtitle(canvas, subtitle, font_size)
             encoder.stdin.write(canvas.tobytes())
+            written_frames = output_index + 1
+            if written_frames % progress_interval == 0 or written_frames == output_frames:
+                write_render_progress(progress_path, "rendering", written_frames, output_frames)
     finally:
         cap.release()
         encoder.stdin.close()
     return_code = encoder.wait()
     if return_code != 0:
         raise RuntimeError(f"FFmpeg encoder exited with code {return_code}")
+    if frame_error:
+        raise RuntimeError(frame_error)
+    write_render_progress(progress_path, "complete", output_frames, output_frames, output=str(output_path))
     return output_path
 
 
@@ -581,12 +617,25 @@ def main() -> int:
     if len(sys.argv) not in (2, 3):
         print("Usage: render_project.py PROJECT_DIR [EDIT_JSON]", file=sys.stderr)
         return 2
+    project_dir = Path(sys.argv[1]).resolve()
     try:
         edit_path = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None
-        output = render(Path(sys.argv[1]).resolve(), edit_path)
+        output = render(project_dir, edit_path)
         print(str(output))
         return 0
     except Exception as error:  # surfaced verbatim in the Tauri UI
+        try:
+            progress_path = project_dir / "render.progress.json"
+            previous = read_json(progress_path, {})
+            write_render_progress(
+                progress_path,
+                "error",
+                int(previous.get("currentFrame", 0)),
+                int(previous.get("totalFrames", 0)),
+                message=str(error),
+            )
+        except Exception:
+            pass
         print(str(error), file=sys.stderr)
         return 1
 

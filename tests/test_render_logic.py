@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from render_project import (  # noqa: E402
     draw_cursor,
     generate_zoom_segments,
     sequence_intervals,
+    write_render_progress,
 )
 
 
@@ -56,6 +58,21 @@ class RenderLogicTests(unittest.TestCase):
             ]
         }
         self.assertEqual(sequence_intervals(edit, 10.0), [(5.0, 7.5), (1.0, 3.0)])
+
+    def test_render_progress_is_atomic_and_complete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            progress_path = Path(directory) / "render.progress.json"
+            write_render_progress(progress_path, "rendering", 45, 100)
+            payload = __import__("json").loads(progress_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "rendering")
+            self.assertEqual(payload["currentFrame"], 45)
+            self.assertEqual(payload["percent"], 45.0)
+            self.assertFalse(progress_path.with_suffix(".json.tmp").exists())
+
+            write_render_progress(progress_path, "complete", 100, 100, output="result.mp4")
+            payload = __import__("json").loads(progress_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["percent"], 100.0)
+            self.assertEqual(payload["output"], "result.mp4")
 
 
 if __name__ == "__main__":

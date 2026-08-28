@@ -50,7 +50,9 @@ npm run tauri dev
 npm run tauri build
 ```
 
-NSIS 설치본은 `src-tauri/target/release/bundle/nsis`에 생성됩니다. 설치본에는 흙캡 앱과 렌더러 스크립트가 포함되지만 FFmpeg·Python·OpenCV 런타임은 포함되지 않습니다.
+일반 사용자용 NSIS EXE는 `src-tauri/target/release/bundle/nsis`, 기관 배포용 MSI는 `src-tauri/target/release/bundle/msi`에 생성됩니다. 설치본에는 흙캡 앱과 렌더러 스크립트가 포함되지만 FFmpeg·Python·OpenCV 런타임은 포함되지 않습니다.
+
+현재 공개 설치본은 코드서명되지 않았습니다. MSI는 그룹 정책과 중앙 배포에 편리하지만, 파일 형식 자체가 코드서명을 대신하지는 않습니다. 조직 배포 전에는 배포 주체의 인증서로 EXE와 MSI를 모두 서명하는 것을 권장합니다.
 
 ## 사용 순서
 
@@ -73,7 +75,8 @@ NSIS 설치본은 `src-tauri/target/release/bundle/nsis`에 생성됩니다. 설
 - 실제 녹화 원본, `.heukcap`, MP4 내보내기, `reports/`, `.env`, 빌드 캐시는 커밋하지 않습니다.
 - 공개용 소스 ZIP은 Git에 커밋된 파일만 `git archive`로 묶어 생성합니다.
 - 공개 배포 전에는 `npm run build`, Rust 테스트, Python 렌더 테스트와 Playwright 스모크 테스트를 다시 실행합니다.
-- 이 저장소에는 원격 저장소 주소가 포함되어 있지 않습니다. GitLab 프로젝트를 만든 뒤 원하는 원격 주소를 별도로 등록할 수 있습니다.
+- GitHub Releases에서 일반 사용자용 EXE와 기관 배포용 MSI, SHA-256 체크섬을 함께 제공합니다.
+- GitHub가 자동으로 제공하는 태그별 소스 ZIP·tar.gz 외에도 저장소 이력이 필요한 경우 Git bundle을 이용할 수 있습니다.
 
 ## 저작권과 라이선스
 

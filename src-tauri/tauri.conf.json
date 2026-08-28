@@ -48,7 +48,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "nsis",
+    "targets": ["nsis", "msi"],
     "publisher": "onpremisehuman",
     "copyright": "Copyright © 2026 onpremisehuman",
     "license": "MIT",
@@ -59,6 +59,12 @@
     "resources": {
       "../scripts/render_project.py": "scripts/render_project.py",
       "../scripts/project_package.py": "scripts/project_package.py"
+    },
+    "windows": {
+      "wix": {
+        "language": "ko-KR",
+        "upgradeCode": "2ce1311a-f3d1-5f30-8bdf-0ebd2fc60bb9"
+      }
     },
     "icon": [
       "icons/32x32.png",

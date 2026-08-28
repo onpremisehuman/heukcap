@@ -32,6 +32,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Install FFmpeg for recovery tests
+        run: choco install ffmpeg --yes --no-progress
+
       - name: Verify frontend and Rust tests
         run: |
           npm run build

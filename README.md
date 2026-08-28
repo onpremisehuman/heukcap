@@ -10,7 +10,16 @@ Copyright © 2026 onpremisehuman · MIT License
 
 > MIT 라이선스이므로 원하시는 대로 기능을 붙여 자유롭게 사용하시면 됩니다~
 
-## v0.3.3 개선
+## v0.3.4 오프라인 전체 설치본
+
+- FFmpeg 8.0.1과 FFprobe를 설치본에 포함하고 설치 폴더의 고정 경로에서만 실행
+- 휴대용 Python 3.11.9, NumPy 2.2.6, OpenCV Headless 4.13.0.90, Pillow 12.1.0 포함
+- Microsoft Edge WebView2 오프라인 설치 프로그램 포함
+- 사용자 PC에 Python·FFmpeg가 없고 인터넷과 `pip`를 사용할 수 없어도 녹화·프로젝트 저장·MP4 렌더 가능
+- 런타임 원본과 Python wheel의 버전·SHA-256을 고정하고 빌드 때 검증
+- 외부 구성요소의 라이선스와 출처를 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에 기록
+
+### v0.3.3 업데이트
 
 - 앱 시작 후 새 버전을 자동 확인하고 상단에 `업데이트 0.3.4`처럼 표시
 - 새 버전과 변경사항을 확인한 뒤 앱 안에서 다운로드·설치
@@ -77,11 +86,10 @@ Copyright © 2026 onpremisehuman · MIT License
 ## 실행 환경
 
 - Windows 10/11
-- FFmpeg 8 이상 (`ffmpeg`가 PATH에 있어야 함)
-- Python 3.11 이상
-- Python 패키지: `pip install -r requirements-render.txt`
+- 일반 사용자는 별도 런타임 설치나 인터넷 연결이 필요하지 않습니다.
+- FFmpeg·FFprobe·Python·NumPy·OpenCV·Pillow와 WebView2 오프라인 설치 프로그램은 전체 설치본에 포함됩니다.
 
-소스 개발에는 Node.js 22, Rust stable, Visual Studio 2022 C++ Build Tools가 추가로 필요합니다.
+소스 개발에는 Node.js 22, Rust stable, Python 3.11, Visual Studio 2022 C++ Build Tools가 필요합니다. 첫 설치본 빌드에서는 고정된 런타임 원본을 내려받으며 이후에는 `%LOCALAPPDATA%\heukcap-build-cache`를 사용합니다.
 
 ```powershell
 npm install
@@ -92,10 +100,10 @@ npm run tauri dev
 
 ```powershell
 $env:TAURI_SIGNING_PRIVATE_KEY="개인키 파일 경로 또는 내용"
-npm run tauri build
+npm run build:installer
 ```
 
-일반 사용자용 NSIS EXE는 `src-tauri/target/release/bundle/nsis`, 기관 배포용 MSI는 `src-tauri/target/release/bundle/msi`에 생성됩니다. 설치본에는 흙캡 앱과 렌더러 스크립트가 포함되지만 FFmpeg·Python·OpenCV 런타임은 포함되지 않습니다.
+일반 사용자용 NSIS EXE는 `src-tauri/target/release/bundle/nsis`, 기관 배포용 MSI는 `src-tauri/target/release/bundle/msi`에 생성됩니다. 두 설치본 모두 렌더러와 전체 런타임을 포함하며, MSI는 WebView2도 인터넷 없이 설치합니다. 포함 파일이 많아 이전 버전보다 설치본과 설치 용량이 크게 증가합니다.
 
 업데이트 기능은 `v0.3.3`부터 적용됩니다. `v0.3.2` 이하 사용자는 한 번 직접 `v0.3.3` 설치본으로 올려야 하며, 이후부터 앱 안에서 업데이트할 수 있습니다. 공개키만 저장소에 포함되고 업데이트 서명 개인키는 저장소 밖과 GitHub Actions Secret에 보관합니다. 포크한 저장소에서는 자체 서명키를 생성하고 `tauri.conf.json`의 공개키와 GitHub Secret을 교체해야 합니다.
 
@@ -114,7 +122,7 @@ Tauri 업데이트 서명은 다운로드 파일의 출처와 무결성을 검�
 - 마이크·시스템 오디오는 아직 녹음하지 않습니다.
 - 특정 창이 녹화 중 움직이면 별도 기록한 커서 좌표가 창 영상과 어긋날 수 있습니다.
 - 렌더링은 CPU 기반이어서 4K 또는 다중 모니터 원본에서는 시간이 걸릴 수 있습니다.
-- 설치 파일에는 렌더러 스크립트가 포함되지만 FFmpeg와 Python 런타임은 별도 설치가 필요합니다.
+- Windows Authenticode 코드서명이 없어 SmartScreen 경고가 나올 수 있습니다.
 
 ## 공개 저장소와 소스 공유
 

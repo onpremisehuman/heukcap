@@ -16,6 +16,7 @@ dist-ssr
 
 # Rust / Tauri build output
 src-tauri/target/
+src-tauri/runtime/
 release/
 reports/
 
@@ -29,6 +30,7 @@ tests/*.jpg
 tests/*.jpeg
 tests/*.heukcap
 tests/fixture_project/exports/
+tests/fixture_project/render.progress.json
 tests/fixture_project/contact-sheet.png
 
 # Editor directories and files

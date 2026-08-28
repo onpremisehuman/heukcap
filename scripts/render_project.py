@@ -616,7 +616,8 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     exports.mkdir(parents=True, exist_ok=True)
     output_path = next_export_path(exports)
     command = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        os.environ.get("HEUKCAP_FFMPEG", "ffmpeg"),
+        "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{output_w}x{output_h}",
         "-r", f"{output_fps:.6f}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "medium",
         "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),

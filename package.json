@@ -1,7 +1,7 @@
 {
   "name": "focus-capture",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "교육 및 시연 영상 제작에 사용할 수 있는 로컬 우선 동영상 캡처기",
   "author": "onpremisehuman",
   "license": "MIT",
@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && npx -y -p node@22.21.1 node node_modules/vite/bin/vite.js build",
+    "prepare:runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare_windows_runtime.ps1",
+    "build:installer": "npm run prepare:runtime && tauri build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

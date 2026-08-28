@@ -24,6 +24,12 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11.9"
+          architecture: "x64"
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2.9.2
         with:
@@ -32,8 +38,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Install FFmpeg for recovery tests
-        run: choco install ffmpeg --yes --no-progress
+      - name: Prepare verified offline runtime
+        shell: pwsh
+        run: |
+          npm run prepare:runtime
+          "$PWD\src-tauri\runtime\windows-x86_64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify frontend and Rust tests
         run: |
@@ -52,7 +61,9 @@ jobs:
           releaseBody: |
             교육 및 시연 영상에 사용할 수 있는 무료 오픈소스 동영상 캡처기입니다.
 
-            v0.3.3부터 앱 안에서 서명된 다음 버전을 확인하고 설치할 수 있습니다.
+            v0.3.4는 FFmpeg·FFprobe·Python·NumPy·OpenCV·Pillow와 WebView2 오프라인 설치 프로그램을 모두 포함한 전체 설치본입니다. 인터넷이 차단된 환경에서도 별도 런타임 설치 없이 사용할 수 있습니다.
+
+            v0.3.3부터 앱 안에서 서명된 다음 버전을 확인하고 설치할 수 있습니다. v0.3.2 이하 사용자는 v0.3.4 설치본으로 한 번 직접 업데이트해 주세요.
           generateReleaseNotes: true
           releaseDraft: false
           prerelease: false

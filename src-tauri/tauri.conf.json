@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "흙캡",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "identifier": "kr.chiclooc.focuscapture",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run prepare:runtime && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -59,9 +59,14 @@
     "longDescription": "흙캡은 화면 녹화, 커서·클릭 이벤트, 자동 줌, 자막과 컷 편집을 로컬에서 처리하는 교육 및 시연 영상용 동영상 캡처기입니다.",
     "resources": {
       "../scripts/render_project.py": "scripts/render_project.py",
-      "../scripts/project_package.py": "scripts/project_package.py"
+      "../scripts/project_package.py": "scripts/project_package.py",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "runtime/windows-x86_64/": "runtime/"
     },
     "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
       "wix": {
         "language": "ko-KR",
         "upgradeCode": "2ce1311a-f3d1-5f30-8bdf-0ebd2fc60bb9"

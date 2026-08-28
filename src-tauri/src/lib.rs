@@ -10,7 +10,7 @@ use std::{
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -234,6 +234,68 @@ fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
     command
 }
 
+static BUNDLED_RUNTIME_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+fn initialize_bundled_runtime(app: &tauri::AppHandle) -> Result<(), String> {
+    let root = app
+        .path()
+        .resource_dir()
+        .map_err(|error| format!("앱 리소스 경로를 찾지 못했습니다: {error}"))?
+        .join("runtime");
+    let required = [
+        root.join("ffmpeg.exe"),
+        root.join("ffprobe.exe"),
+        root.join("python").join("python.exe"),
+        root.join("runtime-manifest.json"),
+    ];
+    if let Some(missing) = required.iter().find(|path| !path.is_file()) {
+        if cfg!(debug_assertions) {
+            return Ok(());
+        }
+        return Err(format!(
+            "설치본에 내장 런타임이 없습니다: {}. 흙캡 전체 설치본을 다시 설치해 주세요.",
+            missing.display()
+        ));
+    }
+    BUNDLED_RUNTIME_ROOT
+        .set(root)
+        .map_err(|_| "내장 런타임이 이미 초기화되었습니다.".to_string())
+}
+
+fn runtime_program(relative: &Path, development_fallback: &str) -> Result<PathBuf, String> {
+    if let Some(root) = BUNDLED_RUNTIME_ROOT.get() {
+        let program = root.join(relative);
+        if program.is_file() {
+            return Ok(program);
+        }
+        return Err(format!(
+            "내장 실행파일을 찾지 못했습니다: {}",
+            program.display()
+        ));
+    }
+    if cfg!(debug_assertions) {
+        Ok(PathBuf::from(development_fallback))
+    } else {
+        Err("내장 런타임이 초기화되지 않았습니다.".to_string())
+    }
+}
+
+fn bundled_python_command() -> Result<Command, String> {
+    let python = runtime_program(Path::new("python").join("python.exe").as_path(), "python")?;
+    let mut command = hidden_command(python);
+    if let Some(root) = BUNDLED_RUNTIME_ROOT.get() {
+        let python_root = root.join("python");
+        command
+            .env("PYTHONHOME", &python_root)
+            .env("PYTHONNOUSERSITE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONUTF8", "1")
+            .env("HEUKCAP_FFMPEG", root.join("ffmpeg.exe"))
+            .env("HEUKCAP_FFPROBE", root.join("ffprobe.exe"));
+    }
+    Ok(command)
+}
+
 fn show_recording_indicator(app: &tauri::AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("recording-indicator")
@@ -433,22 +495,24 @@ fn wait_for_child_with_timeout(
     }
 }
 
-fn find_ffmpeg() -> Result<String, String> {
-    let status = hidden_command("ffmpeg")
+fn find_ffmpeg() -> Result<PathBuf, String> {
+    let ffmpeg = runtime_program(Path::new("ffmpeg.exe"), "ffmpeg")?;
+    let status = hidden_command(&ffmpeg)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map_err(|_| "FFmpeg를 찾지 못했습니다. PATH에 ffmpeg를 추가해 주세요.".to_string())?;
     if status.success() {
-        Ok("ffmpeg".to_string())
+        Ok(ffmpeg)
     } else {
         Err("FFmpeg 실행에 실패했습니다.".to_string())
     }
 }
 
 fn probe_media_duration(path: &Path) -> Result<f64, String> {
-    let output = hidden_command("ffprobe")
+    let ffprobe = runtime_program(Path::new("ffprobe.exe"), "ffprobe")?;
+    let output = hidden_command(ffprobe)
         .args([
             "-v",
             "error",
@@ -506,7 +570,7 @@ fn consolidate_recording_segments(
         .append(true)
         .open(log_path)
         .map_err(|error| error.to_string())?;
-    let status = hidden_command("ffmpeg")
+    let status = hidden_command(find_ffmpeg()?)
         .current_dir(segment_dir)
         .args([
             "-y",
@@ -543,7 +607,7 @@ fn remux_recording(raw_path: &Path, preview_path: &Path, log_path: &Path) -> Res
         .append(true)
         .open(log_path)
         .map_err(|error| error.to_string())?;
-    let status = hidden_command("ffmpeg")
+    let status = hidden_command(find_ffmpeg()?)
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(raw_path)
         .args(["-c", "copy", "-movflags", "+faststart"])
@@ -1946,7 +2010,7 @@ fn save_project(app: tauri::AppHandle, request: SaveProjectRequest) -> Result<St
     manifest["packagePath"] = Value::String(package_path.to_string_lossy().to_string());
     write_json_checkpoint(&project_dir.join("project.json"), &manifest)?;
 
-    let output = hidden_command("python")
+    let output = bundled_python_command()?
         .arg(package_script(&app)?)
         .arg("pack")
         .arg(&project_dir)
@@ -1982,7 +2046,8 @@ fn render_project_blocking(
             serde_json::to_vec_pretty(&request.edit).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let mut child = hidden_command("python")
+        let mut command = bundled_python_command()?;
+        let mut child = command
             .arg(renderer_script(&app)?)
             .arg(&project_dir)
             .arg(&render_edit)
@@ -2347,6 +2412,7 @@ pub fn run() {
         .manage(RecorderState::default())
         .manage(RenderState::default())
         .setup(|app| {
+            initialize_bundled_runtime(app.handle()).map_err(std::io::Error::other)?;
             close_recording_indicator(app.handle());
             Ok(())
         })

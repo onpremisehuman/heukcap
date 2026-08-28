@@ -47,7 +47,19 @@ function Get-VerifiedDownload {
         Write-Host "Downloading $Url"
         Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing
     }
-    $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+    $stream = [System.IO.File]::OpenRead($Destination)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $actual = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace("-", "")
+        }
+        finally {
+            $sha256.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
     if ($actual -ne $ExpectedSha256) {
         Remove-Item -LiteralPath $Destination -Force
         throw "SHA-256 mismatch for $Destination. Expected $ExpectedSha256, got $actual"
@@ -65,14 +77,16 @@ function Test-Runtime {
             throw "Bundled runtime file is missing: $required"
         }
     }
-    & $ffmpeg -version | Select-Object -First 1
+    $ffmpegOutput = & $ffmpeg -version 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "Bundled FFmpeg smoke test failed"
     }
-    & $ffprobe -version | Select-Object -First 1
+    $ffmpegOutput | Select-Object -First 1
+    $ffprobeOutput = & $ffprobe -version 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "Bundled FFprobe smoke test failed"
     }
+    $ffprobeOutput | Select-Object -First 1
     & $python -c "import cv2, numpy, PIL; print('Python runtime OK: cv2=' + cv2.__version__ + ', numpy=' + numpy.__version__ + ', Pillow=' + PIL.__version__)"
     if ($LASTEXITCODE -ne 0) {
         throw "Bundled Python module smoke test failed"

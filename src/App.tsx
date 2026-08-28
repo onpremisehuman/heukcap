@@ -1,5 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useEffect, useMemo, useRef, useState } from "react";
 import appIcon from "../design/heukcap-record-symbol.svg";
 import RegionSelector, { type RegionPreview } from "./RegionSelector";
@@ -25,6 +27,7 @@ type StopRecordingResult = ProjectInfo & { warning?: string };
 type RenderProgress = { status: "queued" | "preparing" | "rendering" | "complete" | "error"; percent: number; currentFrame: number; totalFrames: number; message?: string; output?: string };
 type RecoveryResult = { recovered: number; pending: number; failed: string[] };
 type RecordingPhase = "idle" | "countdown" | "starting" | "recording" | "stopping";
+type UpdatePhase = "idle" | "checking" | "current" | "available" | "downloading" | "installing" | "error";
 type Region = { x: number; y: number; width: number; height: number };
 type HydratedProject = { loaded: LoadedProject; edit: EditState };
 
@@ -139,8 +142,15 @@ function App() {
   const [selectedSubtitleId, setSelectedSubtitleId] = useState("");
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [currentVersion, setCurrentVersion] = useState("");
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase>("idle");
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateError, setUpdateError] = useState("");
 
   const recording = phase === "recording";
+  const updating = updatePhase === "downloading" || updatePhase === "installing";
   const clips = edit.clips;
   const duration = sequenceDuration(clips);
   const sourcePosition = useMemo(() => locateSequenceTime(clips, currentTime), [clips, currentTime]);
@@ -212,6 +222,12 @@ function App() {
     void recover();
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, []);
+  useEffect(() => {
+    if (!isTauri()) return;
+    void getVersion().then(setCurrentVersion).catch(() => { /* updater check will surface manual errors */ });
+    const timer = window.setTimeout(() => void checkForAppUpdate(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, []);
   useEffect(() => () => {
     if (playbackFrameRef.current !== null) cancelAnimationFrame(playbackFrameRef.current);
   }, []);
@@ -247,10 +263,65 @@ function App() {
     void getCurrentWindow().onCloseRequested((event) => {
       if (allowCloseRef.current) return;
       if (rendering) { event.preventDefault(); setStatus("영상 렌더링이 끝날 때까지 종료를 막았습니다. 진행률이 100%가 되면 종료할 수 있습니다."); return; }
+      if (updating) { event.preventDefault(); setStatus("업데이트 파일을 준비하고 있습니다. 설치 프로그램이 시작될 때까지 흙캡을 닫지 마세요."); return; }
       if (dirty || phase !== "idle") { event.preventDefault(); setExitPromptOpen(true); }
     }).then((value) => { unlisten = value; });
     return () => unlisten?.();
-  }, [dirty, phase, rendering]);
+  }, [dirty, phase, rendering, updatePhase]);
+
+  async function checkForAppUpdate(manual: boolean) {
+    if (!isTauri() || updating || updatePhase === "checking") return;
+    setUpdateError(""); setUpdateProgress(0); setUpdatePhase("checking");
+    if (manual) setUpdateOpen(true);
+    try {
+      const version = await getVersion();
+      setCurrentVersion(version);
+      const found = await check({ timeout: 15000 });
+      if (found) {
+        setAvailableUpdate(found); setUpdatePhase("available");
+        if (manual) setUpdateOpen(true);
+      } else {
+        setAvailableUpdate(null); setUpdatePhase("current");
+        if (manual) setUpdateOpen(true);
+      }
+    } catch (error) {
+      setUpdateError(`업데이트 정보를 확인하지 못했습니다: ${String(error)}`);
+      setUpdatePhase("error");
+      if (manual) setUpdateOpen(true);
+    }
+  }
+
+  async function installAppUpdate() {
+    if (!availableUpdate || updating) return;
+    if (phase !== "idle" || rendering || saving) {
+      setUpdateError(phase !== "idle" ? "녹화를 안전하게 종료한 뒤 업데이트해 주세요." : rendering ? "영상 렌더링이 끝난 뒤 업데이트해 주세요." : "프로젝트 저장이 끝난 뒤 업데이트해 주세요.");
+      return;
+    }
+    if (dirty) {
+      if (!project) { setUpdateError("저장하지 않은 작업을 확인할 수 없어 업데이트를 시작하지 않았습니다."); return; }
+      if (!window.confirm("업데이트를 설치하면 흙캡이 종료됩니다. 현재 편집 내용을 저장하고 업데이트할까요?")) return;
+      if (!await persistProject()) { setUpdateError("프로젝트 저장에 실패해 업데이트를 시작하지 않았습니다."); return; }
+    }
+    let downloaded = 0;
+    let total = 0;
+    setUpdateError(""); setUpdateProgress(0); setUpdatePhase("downloading");
+    setStatus(`흙캡 ${availableUpdate.version} 업데이트를 다운로드하고 있습니다.`);
+    try {
+      await availableUpdate.download((event) => {
+        if (event.event === "Started") { total = event.data.contentLength ?? 0; setUpdateProgress(0); }
+        if (event.event === "Progress") { downloaded += event.data.chunkLength; setUpdateProgress(total > 0 ? Math.min(99, downloaded / total * 100) : 0); }
+        if (event.event === "Finished") setUpdateProgress(100);
+      }, { timeout: 120000 });
+      setUpdatePhase("installing"); setStatus("업데이트 설치 프로그램을 시작합니다. 흙캡이 자동으로 다시 열립니다.");
+      allowCloseRef.current = true;
+      await availableUpdate.install();
+    } catch (error) {
+      allowCloseRef.current = false;
+      setUpdateError(`업데이트 설치를 완료하지 못했습니다: ${String(error)}`);
+      setUpdatePhase("error");
+      setStatus("업데이트가 설치되지 않았습니다. 현재 버전은 그대로 유지됩니다.");
+    }
+  }
 
   function selectedTarget(): CaptureTarget | null {
     if (captureMode === "region") return region ? { mode: "region", ...region } : null;
@@ -539,10 +610,11 @@ function App() {
         <div className="brand-block"><div className="brand-mark"><img src={appIcon} alt="" /></div><div><strong>흙캡</strong><span>교육·시연 영상용 캡처기 · © 2026 onpremisehuman</span></div></div>
         <div className="project-head"><input value={projectName} disabled={!project} aria-label="프로젝트 이름" onChange={(event) => { setProjectName(event.target.value); setDirty(true); setAutosaveState("저장하지 않은 변경"); }} /><span className={dirty ? "save-state dirty" : "save-state"}>{autosaveState}</span></div>
         <div className="record-controls">
+          <button className={`update-button ${availableUpdate ? "available" : ""}`} onClick={() => availableUpdate ? setUpdateOpen(true) : void checkForAppUpdate(true)} disabled={phase !== "idle" || rendering || updating || updatePhase === "checking"}>{updatePhase === "checking" ? "확인 중…" : availableUpdate ? `업데이트 ${availableUpdate.version}` : "업데이트"}</button>
           <button className="library-button" onClick={() => { setLibraryError(""); setLibraryOpen(true); void refreshLibrary(); }} disabled={phase !== "idle" || rendering}>보관함</button>
-          <button className="save-button" onClick={() => void persistProject()} disabled={!project || saving || phase !== "idle" || rendering}>{saving ? "저장 중…" : dirty ? "프로젝트 저장" : "저장됨"}</button>
-          {recording ? <button className="record-button stop" onClick={() => void finalizeRecording()}><i /> {formatTime(elapsed)} 종료</button> : <div className="record-split"><button className="record-button" onClick={() => void startRecording()} disabled={phase !== "idle" || rendering || saving}><i /> {phase === "starting" ? "확인 중…" : "녹화 시작"}</button><button className="target-button" aria-label="녹화 대상 선택" disabled={phase !== "idle" || rendering || saving} onClick={() => { setCapturePickerOpen((value) => !value); if (captureMode === "window") void refreshWindows(); }}>{captureLabel(captureMode)} ▾</button></div>}
-          <button className="render-button" onClick={() => void render()} disabled={!project || rendering || phase !== "idle" || saving}>{rendering ? `렌더링 ${Math.round(renderProgress?.percent ?? 0)}%` : "MP4 내보내기"}</button>
+          <button className="save-button" onClick={() => void persistProject()} disabled={!project || saving || phase !== "idle" || rendering || updating}>{saving ? "저장 중…" : dirty ? "프로젝트 저장" : "저장됨"}</button>
+          {recording ? <button className="record-button stop" onClick={() => void finalizeRecording()}><i /> {formatTime(elapsed)} 종료</button> : <div className="record-split"><button className="record-button" onClick={() => void startRecording()} disabled={phase !== "idle" || rendering || saving || updating}><i /> {phase === "starting" ? "확인 중…" : "녹화 시작"}</button><button className="target-button" aria-label="녹화 대상 선택" disabled={phase !== "idle" || rendering || saving || updating} onClick={() => { setCapturePickerOpen((value) => !value); if (captureMode === "window") void refreshWindows(); }}>{captureLabel(captureMode)} ▾</button></div>}
+          <button className="render-button" onClick={() => void render()} disabled={!project || rendering || phase !== "idle" || saving || updating}>{rendering ? `렌더링 ${Math.round(renderProgress?.percent ?? 0)}%` : "MP4 내보내기"}</button>
         </div>
         {rendering && <div className="render-progress" role="progressbar" aria-label="영상 렌더링 진행률" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(renderProgress?.percent ?? 0)}><i style={{ width: `${renderProgress?.percent ?? 0}%` }} /><span>{renderProgress?.status === "preparing" || renderProgress?.status === "queued" ? "렌더 준비 중" : `영상 렌더링 ${Math.round(renderProgress?.percent ?? 0)}%`}{renderProgress?.totalFrames ? ` · ${renderProgress.currentFrame.toLocaleString()} / ${renderProgress.totalFrames.toLocaleString()} 프레임` : ""}</span></div>}
         {capturePickerOpen && <CapturePicker projectName={recordingProjectName} setProjectName={setRecordingProjectName} mode={captureMode} setMode={setCaptureMode} region={region} windows={captureWindows} selectedWindowHandle={selectedWindowHandle} setSelectedWindowHandle={setSelectedWindowHandle} chooseRegion={chooseRegion} refreshWindows={refreshWindows} />}
@@ -579,6 +651,7 @@ function App() {
 
       {(phase === "countdown" || phase === "starting") && <div className="countdown-overlay"><div className="countdown-card"><span className="countdown-kicker">{captureLabel(captureMode)} 녹화</span><b>{phase === "starting" ? "●" : countdown}</b><h2>{phase === "starting" ? "실제 영상 저장을 확인하는 중" : "곧 녹화를 시작합니다"}</h2><p>{phase === "starting" ? "첫 영상 프레임과 MKV 파일이 모두 확인되어야 녹화 중으로 표시합니다." : "카운트다운이 끝나면 녹화 장치를 엽니다."}</p>{phase === "countdown" && <button onClick={cancelCountdown}>취소</button>}</div></div>}
       {libraryOpen && <LibraryModal projects={libraryProjects} opening={libraryOpening} error={libraryError} close={() => setLibraryOpen(false)} openProject={openLibraryProject} reveal={reveal} />}
+      {updateOpen && <UpdateModal currentVersion={currentVersion} update={availableUpdate} phase={updatePhase} progress={updateProgress} error={updateError} blocked={phase !== "idle" || rendering || saving} dirty={dirty} close={() => setUpdateOpen(false)} retry={() => void checkForAppUpdate(true)} install={() => void installAppUpdate()} />}
       {regionPreview && <RegionSelector preview={regionPreview} onCancel={() => { setRegionPreview(null); setCapturePickerOpen(true); setStatus("영역 선택을 취소했습니다."); }} onSelected={(selected) => { setRegion(selected); setRegionPreview(null); setCaptureMode("region"); setCapturePickerOpen(true); setStatus(`영역 선택됨 · ${selected.width}×${selected.height}`); }} />}
       {exitPromptOpen && <div className="modal-backdrop"><section className="exit-modal"><span>저장하지 않은 작업</span><h2>프로젝트를 저장하고 종료할까요?</h2><p>{recording ? "녹화를 먼저 안전하게 종료합니다. " : ""}원본 영상은 보관함에 남습니다. ‘저장 안 함’은 편집 내용과 .heukcap 패키지를 만들지 않습니다.</p><div><button className="primary" onClick={() => void exitWithChoice(true)}>저장 후 종료</button><button onClick={() => void exitWithChoice(false)}>저장 안 함</button><button onClick={() => setExitPromptOpen(false)}>취소</button></div></section></div>}
     </main>
@@ -622,6 +695,27 @@ function LibraryModal({ projects, opening, error, close, openProject, reveal }: 
         : <button onClick={() => void openProject(item)} disabled={Boolean(opening)}>{opening === item.projectDir ? "여는 중…" : "열기"}</button>}
         {!unavailable && <button onClick={() => void reveal(item.projectDir)} disabled={Boolean(opening)}>폴더</button>}{item.packagePath && <button onClick={() => void reveal(item.packagePath!)} disabled={Boolean(opening)}>.heukcap</button>}</div></div></article>;
     })}{!projects.length && <div className="library-empty">아직 녹화 프로젝트가 없습니다.</div>}</div></section></div>;
+}
+function UpdateModal({ currentVersion, update, phase, progress, error, blocked, dirty, close, retry, install }: { currentVersion: string; update: Update | null; phase: UpdatePhase; progress: number; error: string; blocked: boolean; dirty: boolean; close: () => void; retry: () => void; install: () => void }) {
+  const busy = phase === "checking" || phase === "downloading" || phase === "installing";
+  return <div className="modal-backdrop"><section className="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
+    <span>APP UPDATE</span>
+    <h2 id="update-title">{phase === "current" ? "최신 버전입니다" : phase === "available" ? `흙캡 ${update?.version} 업데이트` : phase === "error" ? "업데이트 확인 필요" : phase === "installing" ? "설치 프로그램 시작 중" : phase === "downloading" ? "업데이트 다운로드 중" : "새 버전 확인 중"}</h2>
+    <p className="update-version">현재 {currentVersion || "확인 중"}{update ? <><i>→</i>새 버전 {update.version}</> : null}</p>
+    {phase === "checking" && <p className="update-message">GitHub 릴리스에서 서명된 최신 버전을 확인하고 있습니다.</p>}
+    {phase === "current" && <p className="update-message">설치된 흙캡이 공개된 최신 버전과 같습니다.</p>}
+    {update?.body && (phase === "available" || phase === "downloading" || phase === "installing") && <div className="update-notes"><b>업데이트 내용</b><p>{update.body}</p></div>}
+    {error && <div className="update-error" role="alert">{error}</div>}
+    {(phase === "downloading" || phase === "installing") && <div className="update-download" role="progressbar" aria-label="업데이트 다운로드 진행률" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress)}><div><i style={{ width: `${progress}%` }} /></div><span>{phase === "installing" ? "다운로드 완료 · 설치 프로그램 확인 중" : progress > 0 ? `${Math.round(progress)}% 내려받음` : "다운로드 준비 중"}</span></div>}
+    {phase === "available" && blocked && <p className="update-warning">녹화·렌더링·저장이 끝난 뒤 설치할 수 있습니다.</p>}
+    {phase === "available" && dirty && !blocked && <p className="update-warning">저장하지 않은 편집 내용은 먼저 프로젝트로 저장한 뒤 설치합니다.</p>}
+    <div className="update-actions">
+      {phase === "available" && <button className="primary" onClick={install} disabled={blocked}>{dirty ? "저장 후 업데이트" : "업데이트 설치"}</button>}
+      {phase === "error" && <button className="primary" onClick={retry}>다시 확인</button>}
+      <button onClick={close} disabled={busy}>{phase === "current" ? "확인" : "나중에"}</button>
+    </div>
+    <small>업데이트 파일은 Tauri 서명으로 검증한 뒤 설치합니다.</small>
+  </section></div>;
 }
 function PanelTitle({ eyebrow, title, description }: { eyebrow: string; title: string; description: string }) { return <div className="panel-title"><span>{eyebrow}</span><h2>{title}</h2><p>{description}</p></div>; }
 function Control({ label, value, children }: { label: string; value: string; children: React.ReactNode }) { return <label className="control"><span><b>{label}</b><em>{value}</em></span>{children}</label>; }

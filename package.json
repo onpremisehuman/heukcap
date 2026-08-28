@@ -1,7 +1,7 @@
 {
   "name": "focus-capture",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "교육 및 시연 영상 제작에 사용할 수 있는 로컬 우선 동영상 캡처기",
   "author": "onpremisehuman",
   "license": "MIT",
@@ -15,6 +15,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
+    "@tauri-apps/plugin-updater": "2.10.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

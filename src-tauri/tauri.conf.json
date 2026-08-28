@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "흙캡",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "identifier": "kr.chiclooc.focuscapture",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -48,6 +48,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis", "msi"],
     "publisher": "onpremisehuman",
     "copyright": "Copyright © 2026 onpremisehuman",
@@ -73,5 +74,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFNjFGMjM3QkQ0Rjk3NTUKUldSVmwwKzlOL0poL2pidVprQUlGS3h1Rkp0S3h0NEJybHhGUWk0N2NRWngyVXR1RkJleklmYW4K",
+      "endpoints": [
+        "https://github.com/onpremisehuman/heukcap/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

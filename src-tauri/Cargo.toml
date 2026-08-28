@@ -1,6 +1,6 @@
 [package]
 name = "focus-capture"
-version = "0.3.2"
+version = "0.3.3"
 description = "교육 및 시연 영상 제작에 사용할 수 있는 로컬 우선 동영상 캡처기"
 authors = ["onpremisehuman"]
 license = "MIT"
@@ -21,6 +21,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-opener = "2"
+tauri-plugin-updater = "2.10.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["clock"] }

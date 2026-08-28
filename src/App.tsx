@@ -530,7 +530,7 @@ function App() {
   return (
     <main className="app-shell">
       <header className="topbar">
-        <div className="brand-block"><div className="brand-mark"><img src={appIcon} alt="" /></div><div><strong>흙캡</strong><span>흙수저 캡처기 · 원본 보존형 녹화</span></div></div>
+        <div className="brand-block"><div className="brand-mark"><img src={appIcon} alt="" /></div><div><strong>흙캡</strong><span>교육·시연 영상용 캡처기 · © 2026 onpremisehuman</span></div></div>
         <div className="project-head"><input value={projectName} disabled={!project} aria-label="프로젝트 이름" onChange={(event) => { setProjectName(event.target.value); setDirty(true); setAutosaveState("저장하지 않은 변경"); }} /><span className={dirty ? "save-state dirty" : "save-state"}>{autosaveState}</span></div>
         <div className="record-controls">
           <button className="library-button" onClick={() => { setLibraryOpen(true); void refreshLibrary(); }} disabled={phase !== "idle" || rendering}>보관함</button>

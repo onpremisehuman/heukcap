@@ -1,8 +1,9 @@
 [package]
 name = "focus-capture"
-version = "0.3.0"
-description = "Local-first screen recorder with smart zoom and lightweight editing"
-authors = ["HeukCap contributors"]
+version = "0.3.1"
+description = "교육 및 시연 영상 제작에 사용할 수 있는 로컬 우선 동영상 캡처기"
+authors = ["onpremisehuman"]
+license = "MIT"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

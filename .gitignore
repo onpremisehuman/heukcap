@@ -16,6 +16,8 @@ dist-ssr
 
 # Rust / Tauri build output
 src-tauri/target/
+release/
+reports/
 
 # Python caches
 __pycache__/

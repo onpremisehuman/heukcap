@@ -73,6 +73,21 @@ await page.goto(baseUrl, { waitUntil: "networkidle" });
 await page.getByRole("button", { name: "보관함" }).click();
 await page.getByRole("button", { name: "열기" }).click();
 await page.waitForTimeout(500);
+const pointerTracking = await page.evaluate(async () => {
+  const { pointerAt, smoothPointerSamples } = await import("/src/model.ts");
+  const recorded = [
+    { t: 0, x: 0, y: 0, visible: true },
+    { t: 0.1, x: 120, y: 40, visible: true },
+    { t: 0.2, x: 360, y: 100, visible: true },
+  ];
+  const prepared = smoothPointerSamples(recorded);
+  const atSample = pointerAt(prepared, 0.1);
+  const betweenSamples = pointerAt(prepared, 0.15);
+  return {
+    atSampleError: Math.hypot((atSample?.x || 0) - 120, (atSample?.y || 0) - 40),
+    interpolationError: Math.hypot((betweenSamples?.x || 0) - 240, (betweenSamples?.y || 0) - 70),
+  };
+});
 await page.getByRole("button", { name: "재생" }).click();
 const metrics = await page.evaluate(() => new Promise((resolve) => {
   const samples = [];
@@ -103,8 +118,9 @@ const metrics = await page.evaluate(() => new Promise((resolve) => {
 
 await page.screenshot({ path: path.resolve("tests/motion-fixed.png"), fullPage: true });
 await browser.close();
-console.log(JSON.stringify({ metrics, consoleErrors, failedRequests }, null, 2));
+console.log(JSON.stringify({ metrics, pointerTracking, consoleErrors, failedRequests }, null, 2));
 if (consoleErrors.length || failedRequests.length) throw new Error("console/network error");
+if (pointerTracking.atSampleError > 0.001 || pointerTracking.interpolationError > 0.001) throw new Error("cursor positions lag behind recorded movement");
 if (metrics.frameWidthRange > 0.5 || metrics.frameHeightRange > 0.5) throw new Error("preview frame changed size while zooming");
 if (metrics.cameraScaleRange < 0.1) throw new Error("camera zoom did not run");
 if (metrics.cursorPositions < 30) throw new Error("cursor did not update smoothly");

@@ -132,16 +132,9 @@ def prepare_pointer(samples: list[dict]) -> tuple[np.ndarray, np.ndarray]:
         return np.array([0.0]), np.array([[0.0, 0.0]])
     times = np.array([float(item["t"]) for item in samples], dtype=np.float64)
     raw = np.array([[float(item["x"]), float(item["y"])] for item in samples], dtype=np.float64)
-    smooth = np.empty_like(raw)
-    smooth[0] = raw[0]
-    for index in range(1, len(raw)):
-        dt = max(0.001, min(0.05, times[index] - times[index - 1]))
-        distance = float(np.linalg.norm(raw[index] - raw[index - 1]))
-        speed = distance / dt
-        cutoff = 7.0 + min(21.0, speed / 180.0)
-        amount = 1.0 - math.exp(-2.0 * math.pi * cutoff * dt)
-        smooth[index] = smooth[index - 1] + (raw[index] - smooth[index - 1]) * amount
-    return times, smooth
+    # 125Hz 원본 좌표를 30fps 출력 시점에 선형 보간한다. 인과형 smoothing은
+    # 커서를 실제 위치보다 뒤에 남기므로 좌표 자체에는 저역통과 필터를 적용하지 않는다.
+    return times, raw
 
 
 def pointer_at(times: np.ndarray, positions: np.ndarray, time_s: float) -> np.ndarray:

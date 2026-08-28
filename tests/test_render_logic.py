@@ -21,12 +21,23 @@ from render_project import (  # noqa: E402
     generate_zoom_segments,
     next_export_path,
     parse_subtitle_runs,
+    prepare_pointer,
     sequence_intervals,
     write_render_progress,
 )
 
 
 class RenderLogicTests(unittest.TestCase):
+    def test_pointer_preparation_preserves_recorded_positions_without_lag(self):
+        samples = [
+            {"t": 0.0, "x": 0.0, "y": 0.0},
+            {"t": 0.1, "x": 120.0, "y": 40.0},
+            {"t": 0.2, "x": 360.0, "y": 100.0},
+        ]
+        times, positions = prepare_pointer(samples)
+        np.testing.assert_allclose(times, [0.0, 0.1, 0.2])
+        np.testing.assert_allclose(positions, [[0.0, 0.0], [120.0, 40.0], [360.0, 100.0]])
+
     def test_export_names_are_korean_and_increment_per_project(self):
         with tempfile.TemporaryDirectory() as directory:
             exports = Path(directory)

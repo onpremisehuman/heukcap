@@ -156,8 +156,10 @@ struct RecordingSession {
     child: Child,
     _job: RecordingJob,
     started: Instant,
+    started_at: SystemTime,
     last_progress_at: Instant,
     last_progress_seconds: f64,
+    event_time_offset: Option<f64>,
     verified: bool,
     width: i32,
     height: i32,
@@ -343,6 +345,37 @@ fn parse_ffmpeg_progress(contents: &str) -> Option<f64> {
                 .find_map(|line| line.strip_prefix("out_time=").and_then(parse_ffmpeg_time))
         })
         .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn recording_event_time_offset(
+    started_at: SystemTime,
+    progress_path: &Path,
+    progress_seconds: f64,
+) -> f64 {
+    let wall_seconds = progress_path
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(started_at).ok())
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(progress_seconds);
+    (wall_seconds - progress_seconds).clamp(0.0, RECORDING_STARTUP_GRACE.as_secs_f64())
+}
+
+fn align_recording_events(
+    pointer: &mut Vec<PointerSample>,
+    clicks: &mut Vec<ClickEvent>,
+    offset: f64,
+    duration: f64,
+) {
+    for sample in pointer.iter_mut() {
+        sample.t -= offset;
+    }
+    for event in clicks.iter_mut() {
+        event.t -= offset;
+    }
+    pointer.retain(|sample| sample.t >= 0.0 && sample.t <= duration + 0.05);
+    clicks.retain(|event| event.t >= 0.0 && event.t <= duration + 0.05);
 }
 
 fn read_ffmpeg_progress(path: &Path) -> Option<f64> {
@@ -825,9 +858,16 @@ fn spawn_recording_watchdog(app: tauri::AppHandle, recorder: Arc<Mutex<Option<Re
             }
             if !session.verified && session.last_progress_seconds >= 0.05 && bytes_written > 0 {
                 session.verified = true;
+                let event_time_offset = recording_event_time_offset(
+                    session.started_at,
+                    &session.progress_path,
+                    session.last_progress_seconds,
+                );
+                session.event_time_offset = Some(event_time_offset);
                 let manifest_path = session.project_dir.join("project.json");
                 let mut manifest = read_json_value(&manifest_path, json!({}));
                 manifest["capture"]["verified"] = Value::Bool(true);
+                manifest["capture"]["pointerTimeOffset"] = Value::from(event_time_offset);
                 manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
                 let _ = write_json_checkpoint(&manifest_path, &manifest);
             }
@@ -1078,6 +1118,7 @@ fn start_recording(
     let ffmpeg_stdin = Arc::new(Mutex::new(child.stdin.take()));
 
     let started = Instant::now();
+    let started_at = SystemTime::now();
     let pointer = Arc::new(Mutex::new(Vec::new()));
     let clicks = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicBool::new(true));
@@ -1106,8 +1147,10 @@ fn start_recording(
         child,
         _job: job,
         started,
+        started_at,
         last_progress_at: started,
         last_progress_seconds: 0.0,
+        event_time_offset: None,
         verified: false,
         width,
         height,
@@ -1185,9 +1228,16 @@ fn recording_status(
             }
             if !session.verified && session.last_progress_seconds >= 0.05 && bytes_written > 0 {
                 session.verified = true;
+                let event_time_offset = recording_event_time_offset(
+                    session.started_at,
+                    &session.progress_path,
+                    session.last_progress_seconds,
+                );
+                session.event_time_offset = Some(event_time_offset);
                 let manifest_path = session.project_dir.join("project.json");
                 let mut manifest = read_json_value(&manifest_path, json!({}));
                 manifest["capture"]["verified"] = Value::Bool(true);
+                manifest["capture"]["pointerTimeOffset"] = Value::from(event_time_offset);
                 manifest["updatedAt"] = Value::String(Local::now().to_rfc3339());
                 let _ = write_json_checkpoint(&manifest_path, &manifest);
             }
@@ -1385,8 +1435,8 @@ fn stop_recording(
     if duration <= 0.0 {
         return Err("실제 녹화 영상 길이가 0초입니다.".to_string());
     }
-    pointer.retain(|sample| sample.t <= duration + 0.05);
-    clicks.retain(|event| event.t <= duration + 0.05);
+    let event_time_offset = session.event_time_offset.unwrap_or(0.0);
+    align_recording_events(&mut pointer, &mut clicks, event_time_offset, duration);
     if (observed_elapsed - duration).abs() > 2.0 && warning.is_none() {
         warning = Some(format!(
             "화면 기록 길이({duration:.1}초)와 녹화 타이머({observed_elapsed:.1}초)가 달라 실제 영상 길이로 저장했습니다."
@@ -1409,6 +1459,7 @@ fn stop_recording(
         "originX": session.origin_x, "originY": session.origin_y,
         "width": session.width, "height": session.height,
         "fps": 30, "duration": duration,
+        "pointerTimeOffset": event_time_offset,
         "inProgress": false, "verified": session.verified,
         "recovered": warning.is_some()
     });
@@ -1550,8 +1601,11 @@ fn recover_interrupted_project(project_dir: &Path) -> Result<f64, String> {
     let mut clicks: Vec<ClickEvent> = read_json_checkpoint(&clicks_path)
         .or_else(|| read_json_checkpoint(&events_dir.join("clicks.live.json")))
         .unwrap_or_default();
-    pointer.retain(|sample| sample.t <= duration + 0.05);
-    clicks.retain(|event| event.t <= duration + 0.05);
+    let event_time_offset = manifest
+        .pointer("/capture/pointerTimeOffset")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    align_recording_events(&mut pointer, &mut clicks, event_time_offset, duration);
     write_json_checkpoint(&pointer_path, &pointer)?;
     write_json_checkpoint(&clicks_path, &clicks)?;
 
@@ -1750,6 +1804,26 @@ fn project_payload(project_dir: &Path) -> Result<Value, String> {
     }))
 }
 
+fn compare_project_summaries(left: &Value, right: &Value) -> std::cmp::Ordering {
+    let unavailable = |project: &Value| {
+        project
+            .get("failed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || project
+                .get("inProgress")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    };
+    unavailable(left).cmp(&unavailable(right)).then_with(|| {
+        right
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(left.get("updatedAt").and_then(Value::as_str).unwrap_or(""))
+    })
+}
+
 #[tauri::command]
 fn list_projects() -> Result<Value, String> {
     let new_root = default_project_root()?;
@@ -1804,13 +1878,7 @@ fn list_projects() -> Result<Value, String> {
             }));
         }
     }
-    projects.sort_by(|left, right| {
-        right
-            .get("updatedAt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .cmp(left.get("updatedAt").and_then(Value::as_str).unwrap_or(""))
-    });
+    projects.sort_by(compare_project_summaries);
     Ok(Value::Array(projects))
 }
 
@@ -2048,6 +2116,62 @@ mod tests {
         assert!(region.0 + region.2 <= 2560);
         assert!(region.1 >= -120);
         assert!(region.1 + region.3 <= 1440);
+    }
+
+    #[test]
+    fn aligns_cursor_and_click_events_to_the_first_video_frame() {
+        let mut pointer = vec![
+            PointerSample {
+                t: 0.10,
+                x: 10.0,
+                y: 10.0,
+                cursor_handle: 1,
+                visible: true,
+            },
+            PointerSample {
+                t: 0.35,
+                x: 40.0,
+                y: 30.0,
+                cursor_handle: 1,
+                visible: true,
+            },
+            PointerSample {
+                t: 1.20,
+                x: 100.0,
+                y: 80.0,
+                cursor_handle: 1,
+                visible: true,
+            },
+        ];
+        let mut clicks = vec![ClickEvent {
+            t: 0.50,
+            x: 42.0,
+            y: 31.0,
+            button: "left".to_string(),
+        }];
+
+        align_recording_events(&mut pointer, &mut clicks, 0.25, 1.0);
+
+        assert_eq!(pointer.len(), 2);
+        assert!((pointer[0].t - 0.10).abs() < 1e-9);
+        assert!((pointer[1].t - 0.95).abs() < 1e-9);
+        assert_eq!(clicks.len(), 1);
+        assert!((clicks[0].t - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lists_openable_projects_before_failed_or_pending_entries() {
+        let mut projects = [
+            json!({ "name": "실패", "failed": true, "updatedAt": "2026-08-28T11:00:00+09:00" }),
+            json!({ "name": "열림", "failed": false, "inProgress": false, "updatedAt": "2026-08-27T11:00:00+09:00" }),
+            json!({ "name": "복구 대기", "inProgress": true, "updatedAt": "2026-08-29T11:00:00+09:00" }),
+        ];
+
+        projects.sort_by(compare_project_summaries);
+
+        assert_eq!(projects[0]["name"], "열림");
+        assert_eq!(projects[1]["name"], "복구 대기");
+        assert_eq!(projects[2]["name"], "실패");
     }
 
     #[test]

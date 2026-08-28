@@ -263,23 +263,11 @@ export function pointerAt(samples: PointerSample[], time: number): PointerSample
 }
 
 export function smoothPointerSamples(samples: PointerSample[]) {
-  if (samples.length < 2) return samples;
-  const result: PointerSample[] = [{ ...samples[0] }];
-  let x = samples[0].x;
-  let y = samples[0].y;
-  for (let index = 1; index < samples.length; index += 1) {
-    const previous = samples[index - 1];
-    const sample = samples[index];
-    const dt = Math.max(0.001, Math.min(0.05, sample.t - previous.t));
-    const distance = Math.hypot(sample.x - previous.x, sample.y - previous.y);
-    const speed = distance / dt;
-    const cutoff = 7 + Math.min(21, speed / 180);
-    const amount = 1 - Math.exp(-2 * Math.PI * cutoff * dt);
-    x += (sample.x - x) * amount;
-    y += (sample.y - y) * amount;
-    result.push({ ...sample, x, y });
-  }
-  return result;
+  // 녹화기는 약 125Hz로 좌표를 남기므로 재생 시 선형 보간만으로 충분히 부드럽다.
+  // 과거의 인과형 저역통과 필터는 좌표 자체를 뒤로 끌어 실제 커서보다 늦게 보이게 했다.
+  return samples
+    .filter((sample) => Number.isFinite(sample.t) && Number.isFinite(sample.x) && Number.isFinite(sample.y))
+    .map((sample) => ({ ...sample }));
 }
 
 function smoothstep(value: number) {

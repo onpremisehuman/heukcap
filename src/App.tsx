@@ -132,6 +132,8 @@ function App() {
   const [regionPreview, setRegionPreview] = useState<RegionPreview | null>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryProjects, setLibraryProjects] = useState<ProjectSummary[]>([]);
+  const [libraryOpening, setLibraryOpening] = useState("");
+  const [libraryError, setLibraryError] = useState("");
   const [exitPromptOpen, setExitPromptOpen] = useState(false);
   const [selectedClipId, setSelectedClipId] = useState("");
   const [selectedSubtitleId, setSelectedSubtitleId] = useState("");
@@ -175,7 +177,8 @@ function App() {
 
   async function refreshLibrary() {
     if (!isTauri()) return;
-    try { setLibraryProjects(await invoke<ProjectSummary[]>("list_projects")); } catch { setLibraryProjects([]); }
+    try { setLibraryProjects(await invoke<ProjectSummary[]>("list_projects")); }
+    catch (error) { setLibraryProjects([]); setLibraryError(`보관함을 불러오지 못했습니다: ${String(error)}`); }
   }
   async function refreshWindows() {
     if (!isTauri()) return;
@@ -357,10 +360,13 @@ function App() {
   }
 
   async function openLibraryProject(summary: ProjectSummary) {
-    if (summary.failed) { setStatus("이 녹화는 첫 프레임이 저장되기 전에 실패해 열 수 있는 영상이 없습니다. 폴더에서 오류 로그를 확인하세요."); return; }
+    if (summary.failed) { setLibraryError("이 항목은 첫 영상 프레임이 저장되기 전에 실패해 열 수 있는 원본이 없습니다. 오류 폴더에서 녹화 로그를 확인하세요."); return; }
+    if (summary.inProgress) { setLibraryError("이 항목은 중단된 녹화를 복구하는 중입니다. 잠시 뒤 보관함을 다시 열어 주세요."); return; }
     if (dirty && !window.confirm("현재 프로젝트에 저장하지 않은 변경이 있습니다. 다른 프로젝트를 열까요?")) return;
+    setLibraryOpening(summary.projectDir); setLibraryError(""); setStatus(`${summary.name} 프로젝트를 여는 중…`);
     try { const loaded = await invoke<LoadedProject>("load_project", { projectDir: summary.projectDir }); applyHydrated(hydrateProject(loaded)); setLibraryOpen(false); setStatus(`${loaded.name} 프로젝트를 열었습니다.`); }
-    catch (error) { setStatus(String(error)); }
+    catch (error) { const message = String(error); setLibraryError(`프로젝트를 열지 못했습니다: ${message}`); setStatus(message); }
+    finally { setLibraryOpening(""); }
   }
 
   function seek(value: number) {
@@ -533,7 +539,7 @@ function App() {
         <div className="brand-block"><div className="brand-mark"><img src={appIcon} alt="" /></div><div><strong>흙캡</strong><span>교육·시연 영상용 캡처기 · © 2026 onpremisehuman</span></div></div>
         <div className="project-head"><input value={projectName} disabled={!project} aria-label="프로젝트 이름" onChange={(event) => { setProjectName(event.target.value); setDirty(true); setAutosaveState("저장하지 않은 변경"); }} /><span className={dirty ? "save-state dirty" : "save-state"}>{autosaveState}</span></div>
         <div className="record-controls">
-          <button className="library-button" onClick={() => { setLibraryOpen(true); void refreshLibrary(); }} disabled={phase !== "idle" || rendering}>보관함</button>
+          <button className="library-button" onClick={() => { setLibraryError(""); setLibraryOpen(true); void refreshLibrary(); }} disabled={phase !== "idle" || rendering}>보관함</button>
           <button className="save-button" onClick={() => void persistProject()} disabled={!project || saving || phase !== "idle" || rendering}>{saving ? "저장 중…" : dirty ? "프로젝트 저장" : "저장됨"}</button>
           {recording ? <button className="record-button stop" onClick={() => void finalizeRecording()}><i /> {formatTime(elapsed)} 종료</button> : <div className="record-split"><button className="record-button" onClick={() => void startRecording()} disabled={phase !== "idle" || rendering || saving}><i /> {phase === "starting" ? "확인 중…" : "녹화 시작"}</button><button className="target-button" aria-label="녹화 대상 선택" disabled={phase !== "idle" || rendering || saving} onClick={() => { setCapturePickerOpen((value) => !value); if (captureMode === "window") void refreshWindows(); }}>{captureLabel(captureMode)} ▾</button></div>}
           <button className="render-button" onClick={() => void render()} disabled={!project || rendering || phase !== "idle" || saving}>{rendering ? `렌더링 ${Math.round(renderProgress?.percent ?? 0)}%` : "MP4 내보내기"}</button>
@@ -572,7 +578,7 @@ function App() {
       </div></section>
 
       {(phase === "countdown" || phase === "starting") && <div className="countdown-overlay"><div className="countdown-card"><span className="countdown-kicker">{captureLabel(captureMode)} 녹화</span><b>{phase === "starting" ? "●" : countdown}</b><h2>{phase === "starting" ? "실제 영상 저장을 확인하는 중" : "곧 녹화를 시작합니다"}</h2><p>{phase === "starting" ? "첫 영상 프레임과 MKV 파일이 모두 확인되어야 녹화 중으로 표시합니다." : "카운트다운이 끝나면 녹화 장치를 엽니다."}</p>{phase === "countdown" && <button onClick={cancelCountdown}>취소</button>}</div></div>}
-      {libraryOpen && <LibraryModal projects={libraryProjects} close={() => setLibraryOpen(false)} openProject={openLibraryProject} reveal={reveal} />}
+      {libraryOpen && <LibraryModal projects={libraryProjects} opening={libraryOpening} error={libraryError} close={() => setLibraryOpen(false)} openProject={openLibraryProject} reveal={reveal} />}
       {regionPreview && <RegionSelector preview={regionPreview} onCancel={() => { setRegionPreview(null); setCapturePickerOpen(true); setStatus("영역 선택을 취소했습니다."); }} onSelected={(selected) => { setRegion(selected); setRegionPreview(null); setCaptureMode("region"); setCapturePickerOpen(true); setStatus(`영역 선택됨 · ${selected.width}×${selected.height}`); }} />}
       {exitPromptOpen && <div className="modal-backdrop"><section className="exit-modal"><span>저장하지 않은 작업</span><h2>프로젝트를 저장하고 종료할까요?</h2><p>{recording ? "녹화를 먼저 안전하게 종료합니다. " : ""}원본 영상은 보관함에 남습니다. ‘저장 안 함’은 편집 내용과 .heukcap 패키지를 만들지 않습니다.</p><div><button className="primary" onClick={() => void exitWithChoice(true)}>저장 후 종료</button><button onClick={() => void exitWithChoice(false)}>저장 안 함</button><button onClick={() => setExitPromptOpen(false)}>취소</button></div></section></div>}
     </main>
@@ -605,8 +611,17 @@ function Inspector(props: InspectorProps) {
   return <><PanelTitle eyebrow="SEQUENCE" title="클립 편집" description="재생헤드에서 자르거나 클립 양끝 손잡이를 직접 당겨 조절합니다." /><div className="sequence-actions"><button onClick={props.splitClip} disabled={!project}>재생헤드에서 분할</button><button onClick={() => props.trimSelected("start")} disabled={!selectedClipId}>앞부분을 여기까지 자르기</button><button onClick={() => props.trimSelected("end")} disabled={!selectedClipId}>뒷부분을 여기부터 자르기</button><button className="danger" onClick={props.deleteSelectedClip} disabled={clips.length <= 1}>선택 클립 삭제</button></div><div className="info-card">클립 가운데를 드래그하면 순서를 바꾸고, 양끝의 연두색 손잡이를 당기면 시작점과 끝점을 바로 조절할 수 있습니다.</div><div className="clip-list">{clips.map((clip, index) => <button key={clip.id} className={selectedClipId === clip.id ? "active" : ""} onClick={() => { props.setSelectedClipId(clip.id); props.seek(clips.slice(0, index).reduce((sum, item) => sum + item.sourceEnd - item.sourceStart, 0)); }}><b>{index + 1}. {clip.label}</b><span>{formatTime(clip.sourceEnd - clip.sourceStart)}</span></button>)}</div></>;
 }
 
-function LibraryModal({ projects, close, openProject, reveal }: { projects: ProjectSummary[]; close: () => void; openProject: (item: ProjectSummary) => Promise<void>; reveal: (path: string) => Promise<void> }) {
-  return <div className="modal-backdrop"><section className="library-modal"><header><div><span>LIBRARY</span><h2>흙캡 프로젝트 보관함</h2><p>원본은 자동 보관되고, 저장한 편집은 .heukcap으로 묶입니다.</p></div><button onClick={close}>닫기</button></header><div className="library-grid">{projects.map((item) => <article key={item.projectDir}><div className="library-thumb"><i>●</i><span>{item.width}×{item.height}</span></div><div><span className={item.saved ? "library-badge saved" : "library-badge"}>{item.failed ? "녹화 실패 · 원본 없음" : item.inProgress ? "중단 복구 대기" : item.recovered ? "중단 녹화 복구됨" : item.saved ? "프로젝트 저장됨" : "원본만 보관"}</span><h3>{item.name}</h3><p>{formatTime(item.duration)} · 클릭 {item.clicks}개 · {captureLabel(item.captureMode)}</p><div className="library-actions"><button onClick={() => void openProject(item)} disabled={item.inProgress || item.failed}>열기</button><button onClick={() => void reveal(item.projectDir)}>폴더</button>{item.packagePath && <button onClick={() => void reveal(item.packagePath!)}>.heukcap</button>}</div></div></article>)}{!projects.length && <div className="library-empty">아직 녹화 프로젝트가 없습니다.</div>}</div></section></div>;
+function LibraryModal({ projects, opening, error, close, openProject, reveal }: { projects: ProjectSummary[]; opening: string; error: string; close: () => void; openProject: (item: ProjectSummary) => Promise<void>; reveal: (path: string) => Promise<void> }) {
+  const sorted = [...projects].sort((left, right) => Number(Boolean(left.failed || left.inProgress)) - Number(Boolean(right.failed || right.inProgress)) || right.updatedAt.localeCompare(left.updatedAt));
+  return <div className="modal-backdrop"><section className="library-modal"><header><div><span>LIBRARY</span><h2>흙캡 프로젝트 보관함</h2><p>열 수 있는 프로젝트를 먼저 표시합니다. 원본이 없는 실패 기록은 아래쪽에서 로그를 확인할 수 있습니다.</p></div><button onClick={close} disabled={Boolean(opening)}>닫기</button></header>
+    {error && <div className="library-error" role="alert">{error}</div>}
+    <div className="library-grid">{sorted.map((item) => {
+      const unavailable = Boolean(item.failed || item.inProgress);
+      return <article key={item.projectDir} className={unavailable ? "unavailable" : ""}><div className="library-thumb"><i>●</i><span>{item.width}×{item.height}</span></div><div><span className={item.saved ? "library-badge saved" : "library-badge"}>{item.failed ? "녹화 실패 · 원본 없음" : item.inProgress ? "중단 복구 대기" : item.recovered ? "중단 녹화 복구됨" : item.saved ? "프로젝트 저장됨" : "원본만 보관"}</span><h3>{item.name}</h3><p>{formatTime(item.duration)} · 클릭 {item.clicks}개 · {captureLabel(item.captureMode)}</p><div className="library-actions">{unavailable
+        ? <button onClick={() => void reveal(item.projectDir)}>{item.failed ? "오류 폴더" : "복구 폴더"}</button>
+        : <button onClick={() => void openProject(item)} disabled={Boolean(opening)}>{opening === item.projectDir ? "여는 중…" : "열기"}</button>}
+        {!unavailable && <button onClick={() => void reveal(item.projectDir)} disabled={Boolean(opening)}>폴더</button>}{item.packagePath && <button onClick={() => void reveal(item.packagePath!)} disabled={Boolean(opening)}>.heukcap</button>}</div></div></article>;
+    })}{!projects.length && <div className="library-empty">아직 녹화 프로젝트가 없습니다.</div>}</div></section></div>;
 }
 function PanelTitle({ eyebrow, title, description }: { eyebrow: string; title: string; description: string }) { return <div className="panel-title"><span>{eyebrow}</span><h2>{title}</h2><p>{description}</p></div>; }
 function Control({ label, value, children }: { label: string; value: string; children: React.ReactNode }) { return <label className="control"><span><b>{label}</b><em>{value}</em></span>{children}</label>; }

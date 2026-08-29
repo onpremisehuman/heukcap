@@ -277,7 +277,7 @@ fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
 }
 
 static BUNDLED_RUNTIME_ROOT: OnceLock<PathBuf> = OnceLock::new();
-static FFMPEG_PROGRAM: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+static FFMPEG_PROGRAM: OnceLock<PathBuf> = OnceLock::new();
 
 fn initialize_bundled_runtime(app: &tauri::AppHandle) -> Result<(), String> {
     let root = app
@@ -554,7 +554,34 @@ fn resolve_ffmpeg() -> Result<PathBuf, String> {
 }
 
 fn find_ffmpeg() -> Result<PathBuf, String> {
-    FFMPEG_PROGRAM.get_or_init(resolve_ffmpeg).clone()
+    if let Some(program) = FFMPEG_PROGRAM.get() {
+        return Ok(program.clone());
+    }
+    let mut last_error = "FFmpeg 실행 경로를 준비하지 못했습니다.".to_string();
+    for attempt in 0..20 {
+        match cache_resolved_program(&FFMPEG_PROGRAM, resolve_ffmpeg) {
+            Ok(program) => return Ok(program),
+            Err(error) if error.contains("내장 런타임이 초기화되지 않았습니다") && attempt < 19 =>
+            {
+                last_error = error;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error)
+}
+
+fn cache_resolved_program<F>(cache: &OnceLock<PathBuf>, resolver: F) -> Result<PathBuf, String>
+where
+    F: FnOnce() -> Result<PathBuf, String>,
+{
+    if let Some(program) = cache.get() {
+        return Ok(program.clone());
+    }
+    let resolved = resolver()?;
+    let _ = cache.set(resolved.clone());
+    Ok(cache.get().cloned().unwrap_or(resolved))
 }
 
 fn parse_dshow_audio_devices(output: &str) -> Vec<AudioDevice> {
@@ -2437,6 +2464,20 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("heukcap-{label}-{}-{unique}", std::process::id()))
+    }
+
+    #[test]
+    fn failed_program_resolution_is_not_cached() {
+        let cache = OnceLock::new();
+        assert!(cache_resolved_program(&cache, || Err("not ready".to_string())).is_err());
+        assert!(cache.get().is_none());
+
+        let expected = PathBuf::from("ffmpeg-ready.exe");
+        assert_eq!(
+            cache_resolved_program(&cache, || Ok(expected.clone())).unwrap(),
+            expected
+        );
+        assert_eq!(cache.get(), Some(&expected));
     }
 
     #[test]

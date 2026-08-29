@@ -91,7 +91,7 @@ await page.evaluate(() => {
 });
 await expectTime(2.24);
 await page.keyboard.press("Shift+ArrowRight");
-await expectTime(timelineDuration);
+await expectTime(2.44);
 await page.keyboard.press("Home");
 await expectTime(0);
 await page.keyboard.press("End");

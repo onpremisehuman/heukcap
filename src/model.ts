@@ -7,7 +7,7 @@ export type CursorStyle = "clean" | "dark" | "accent" | "dot";
 export type ClickStyle = "ripple" | "glow" | "dot" | "spark" | "none";
 export type SubtitleStyle = "outline" | "box" | "highlight" | "youtube" | "lowerThird" | "bubble";
 export type SubtitlePosition = "top" | "center" | "bottom";
-export type CaptureMode = "full" | "region" | "window";
+export type CaptureMode = "full" | "region" | "window" | "screen";
 
 export type PointerSample = { t: number; x: number; y: number; visible: boolean };
 export type ClickEvent = { t: number; x: number; y: number; button: string };
@@ -22,6 +22,7 @@ export type ProjectInfo = {
   pointerSamples: number;
   clicks: number;
   captureMode?: CaptureMode;
+  hasAudio?: boolean;
 };
 
 export type LoadedProject = {
@@ -46,6 +47,7 @@ export type ProjectSummary = {
   width: number;
   height: number;
   captureMode: CaptureMode;
+  hasAudio?: boolean;
   clicks: number;
   saved: boolean;
   inProgress?: boolean;
@@ -61,6 +63,20 @@ export type CaptureWindow = {
   y: number;
   width: number;
   height: number;
+};
+
+export type CaptureScreen = {
+  title: string;
+  index: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  primary: boolean;
+};
+
+export type AudioDevice = {
+  name: string;
 };
 
 export type CaptureTarget = {
@@ -100,6 +116,8 @@ export type EditState = {
   cuts: Cut[];
   clips: Clip[];
   subtitles: Subtitle[];
+  markIn: number | null;
+  markOut: number | null;
   subtitleSize: number;
   subtitleStyle: SubtitleStyle;
   subtitlePosition: SubtitlePosition;
@@ -139,6 +157,8 @@ export const initialEdit: EditState = {
   cuts: [],
   clips: [],
   subtitles: [],
+  markIn: null,
+  markOut: null,
   subtitleSize: 42,
   subtitleStyle: "box",
   subtitlePosition: "bottom",

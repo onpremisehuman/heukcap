@@ -1,7 +1,7 @@
 {
   "name": "focus-capture",
   "private": true,
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "교육 및 시연 영상 제작에 사용할 수 있는 로컬 우선 동영상 캡처기",
   "author": "onpremisehuman",
   "license": "MIT",

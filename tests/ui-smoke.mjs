@@ -18,7 +18,7 @@ for (const target of [
   page.on("requestfailed", (request) => failedRequests.push(`${request.url()} ${request.failure()?.errorText}`));
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await page.getByRole("button", { name: "녹화 대상 선택" }).click();
-  await page.getByRole("button", { name: "선택 영역" }).click();
+  await page.getByRole("button", { name: "영역 지정" }).click();
   await page.getByRole("button", { name: "녹화 대상 선택" }).click();
   await page.getByLabel("출력 화면").selectOption("vertical");
   await page.getByRole("button", { name: "화면 채우기" }).click();
@@ -31,14 +31,20 @@ for (const target of [
   await page.getByRole("button", { name: /자막/ }).click();
   await page.getByRole("button", { name: /시퀀스/ }).click();
   await page.getByRole("button", { name: /스타일/ }).click();
-  const clampedRegion = await page.evaluate(async () => {
-    const { regionFromSelection } = await import("/src/RegionSelector.tsx");
-    return regionFromSelection(
-      { x: 0, y: 0, width: 1920, height: 1080, imagePath: "unused" },
-      { left: 6, top: 5, width: 1920, height: 1022 },
-      1920,
-      1080,
-    );
+  const selectorGeometry = await page.evaluate(async () => {
+    const { regionFromSelection, windowOverlayRect } = await import("/src/RegionSelector.tsx");
+    const preview = { x: -1920, y: 0, width: 3840, height: 1080, imagePath: "unused" };
+    return {
+      clampedRegion: regionFromSelection(
+        { x: 0, y: 0, width: 1920, height: 1080, imagePath: "unused" },
+        { left: 6, top: 5, width: 1920, height: 1022 },
+        1920,
+        1080,
+      ),
+      leftMonitor: windowOverlayRect(preview, { title: "왼쪽 창", handle: 1, x: -1920, y: 0, width: 1920, height: 1080 }),
+      clippedWindow: windowOverlayRect(preview, { title: "경계 창", handle: 2, x: 1800, y: 900, width: 400, height: 400 }),
+      outsideWindow: windowOverlayRect(preview, { title: "화면 밖", handle: 3, x: 5000, y: 0, width: 400, height: 400 }),
+    };
   });
   const metrics = await page.evaluate(() => ({
     title: document.title,
@@ -54,7 +60,7 @@ for (const target of [
   }));
   const screenshot = path.resolve(`tests/ui-${target.name}.png`);
   await page.screenshot({ path: screenshot, fullPage: true });
-  results.push({ target, metrics, clampedRegion, consoleErrors, failedRequests, screenshot, motionScreenshot });
+  results.push({ target, metrics, selectorGeometry, consoleErrors, failedRequests, screenshot, motionScreenshot });
   await page.close();
 }
 
@@ -64,5 +70,9 @@ for (const result of results) {
   if (result.consoleErrors.length || result.failedRequests.length) throw new Error(`${result.target.name}: console/network error`);
   if (result.metrics.overflowX || result.metrics.overflowY) throw new Error(`${result.target.name}: viewport overflow`);
   if (result.metrics.appName !== "흙캡" || !result.metrics.title.startsWith("흙캡")) throw new Error(`${result.target.name}: product name mismatch`);
-  if (result.clampedRegion.x + result.clampedRegion.width > 1920 || result.clampedRegion.y + result.clampedRegion.height > 1080) throw new Error(`${result.target.name}: selected region overflow`);
+  const { clampedRegion, leftMonitor, clippedWindow, outsideWindow } = result.selectorGeometry;
+  if (clampedRegion.x + clampedRegion.width > 1920 || clampedRegion.y + clampedRegion.height > 1080) throw new Error(`${result.target.name}: selected region overflow`);
+  if (!leftMonitor || leftMonitor.left !== 0 || leftMonitor.width !== 50) throw new Error(`${result.target.name}: negative monitor overlay mismatch`);
+  if (!clippedWindow || clippedWindow.left < 0 || clippedWindow.top < 0 || clippedWindow.left + clippedWindow.width > 100 || clippedWindow.top + clippedWindow.height > 100) throw new Error(`${result.target.name}: clipped window overlay overflow`);
+  if (outsideWindow !== null) throw new Error(`${result.target.name}: offscreen window should be ignored`);
 }

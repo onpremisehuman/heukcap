@@ -127,6 +127,43 @@ def sequence_intervals(edit: dict, duration: float) -> list[tuple[float, float]]
     return subtract_cuts(trim_start, trim_end, list(edit.get("cuts", [])))
 
 
+def media_has_audio(path: Path) -> bool:
+    result = subprocess.run(
+        [
+            os.environ.get("HEUKCAP_FFPROBE", "ffprobe"),
+            "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=index", "-of", "csv=p=0", str(path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def audio_filter_for_intervals(intervals: list[tuple[float, float]], input_index: int = 1) -> str:
+    filters = []
+    labels = []
+    for index, (start, end) in enumerate(intervals):
+        label = f"a{index}"
+        filters.append(
+            f"[{input_index}:a:0]atrim=start={start:.6f}:end={end:.6f},"
+            f"asetpts=PTS-STARTPTS[{label}]"
+        )
+        labels.append(f"[{label}]")
+    joined_label = labels[0]
+    if len(labels) > 1:
+        filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[ajoined]")
+        joined_label = "[ajoined]"
+    output_duration = sum(end - start for start, end in intervals)
+    filters.append(
+        f"{joined_label}apad,atrim=duration={output_duration:.6f},asetpts=PTS-STARTPTS[aout]"
+    )
+    return ";".join(filters)
+
+
 def prepare_pointer(samples: list[dict]) -> tuple[np.ndarray, np.ndarray]:
     if not samples:
         return np.array([0.0]), np.array([[0.0, 0.0]])
@@ -539,6 +576,10 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     if not intervals:
         raise RuntimeError("All footage has been cut.")
     output_duration = sum(end - start for start, end in intervals)
+    has_audio = media_has_audio(screen_path)
+    expects_audio = bool(manifest.get("capture", {}).get("audio", {}).get("enabled", False))
+    if expects_audio and not has_audio:
+        raise RuntimeError("마이크 음성이 포함된 원본이어야 하지만 오디오 스트림을 찾지 못했습니다.")
 
     output_w = int(edit.get("outputWidth", 1920))
     output_h = int(edit.get("outputHeight", 1080))
@@ -619,9 +660,21 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
         os.environ.get("HEUKCAP_FFMPEG", "ffmpeg"),
         "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{output_w}x{output_h}",
-        "-r", f"{output_fps:.6f}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "medium",
-        "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
+        "-r", f"{output_fps:.6f}", "-i", "-",
     ]
+    if has_audio:
+        command.extend([
+            "-i", str(screen_path),
+            "-filter_complex", audio_filter_for_intervals(intervals),
+            "-map", "0:v:0", "-map", "[aout]",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        ])
+    else:
+        command.extend(["-map", "0:v:0", "-an"])
+    command.extend([
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", str(output_path),
+    ])
     encoder = subprocess.Popen(command, stdin=subprocess.PIPE)
     if encoder.stdin is None:
         raise RuntimeError("Could not open encoder pipe")

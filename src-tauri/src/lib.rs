@@ -15,7 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use tauri::Manager;
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -85,6 +85,7 @@ pub struct StopResult {
     fps: i32,
     pointer_samples: usize,
     clicks: usize,
+    has_audio: bool,
     warning: Option<String>,
 }
 
@@ -109,7 +110,7 @@ pub struct RecoveryResult {
     failed: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureTarget {
     mode: String,
@@ -130,6 +131,43 @@ pub struct CaptureWindow {
     y: i32,
     width: i32,
     height: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureScreen {
+    title: String,
+    index: usize,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDevice {
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionPreview {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    image_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSelectorPayload {
+    mode: String,
+    preview: RegionPreview,
+    windows: Vec<CaptureWindow>,
+    screens: Vec<CaptureScreen>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +191,7 @@ struct RecordingSession {
     progress_path: PathBuf,
     project_name: String,
     capture_mode: String,
+    microphone_device: Option<String>,
     child: Child,
     _job: RecordingJob,
     started: Instant,
@@ -180,6 +219,9 @@ struct RecorderState(Arc<Mutex<Option<RecordingSession>>>);
 
 #[derive(Default)]
 struct RenderState(AtomicBool);
+
+#[derive(Default)]
+struct CaptureSelectorState(Mutex<Option<CaptureSelectorPayload>>);
 
 #[cfg(windows)]
 struct RecordingJob(HANDLE);
@@ -235,6 +277,7 @@ fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
 }
 
 static BUNDLED_RUNTIME_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static FFMPEG_PROGRAM: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
 fn initialize_bundled_runtime(app: &tauri::AppHandle) -> Result<(), String> {
     let root = app
@@ -495,7 +538,7 @@ fn wait_for_child_with_timeout(
     }
 }
 
-fn find_ffmpeg() -> Result<PathBuf, String> {
+fn resolve_ffmpeg() -> Result<PathBuf, String> {
     let ffmpeg = runtime_program(Path::new("ffmpeg.exe"), "ffmpeg")?;
     let status = hidden_command(&ffmpeg)
         .arg("-version")
@@ -508,6 +551,52 @@ fn find_ffmpeg() -> Result<PathBuf, String> {
     } else {
         Err("FFmpeg 실행에 실패했습니다.".to_string())
     }
+}
+
+fn find_ffmpeg() -> Result<PathBuf, String> {
+    FFMPEG_PROGRAM.get_or_init(resolve_ffmpeg).clone()
+}
+
+fn parse_dshow_audio_devices(output: &str) -> Vec<AudioDevice> {
+    let mut devices = Vec::new();
+    for line in output.lines().filter(|line| line.contains("(audio)")) {
+        let Some(start) = line.find('"') else {
+            continue;
+        };
+        let rest = &line[start + 1..];
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let name = rest[..end].trim();
+        if !name.is_empty()
+            && !devices
+                .iter()
+                .any(|device: &AudioDevice| device.name == name)
+        {
+            devices.push(AudioDevice {
+                name: name.to_string(),
+            });
+        }
+    }
+    devices
+}
+
+#[tauri::command]
+fn list_audio_devices() -> Result<Vec<AudioDevice>, String> {
+    let output = hidden_command(find_ffmpeg()?)
+        .args([
+            "-hide_banner",
+            "-list_devices",
+            "true",
+            "-f",
+            "dshow",
+            "-i",
+            "dummy",
+        ])
+        .output()
+        .map_err(|error| format!("마이크 목록을 가져오지 못했습니다: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_dshow_audio_devices(&stderr))
 }
 
 fn probe_media_duration(path: &Path) -> Result<f64, String> {
@@ -706,8 +795,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-#[tauri::command]
-fn list_capture_windows() -> Result<Vec<CaptureWindow>, String> {
+fn capture_windows() -> Result<Vec<CaptureWindow>, String> {
     #[cfg(windows)]
     {
         let mut result: Vec<CaptureWindow> = Vec::new();
@@ -715,7 +803,6 @@ fn list_capture_windows() -> Result<Vec<CaptureWindow>, String> {
             EnumWindows(Some(collect_window), LPARAM(&mut result as *mut _ as isize))
                 .map_err(|error| error.to_string())?;
         }
-        result.sort_by_key(|window| window.title.to_lowercase());
         result.dedup_by(|left, right| left.handle == right.handle);
         Ok(result)
     }
@@ -726,7 +813,11 @@ fn list_capture_windows() -> Result<Vec<CaptureWindow>, String> {
 }
 
 #[tauri::command]
-fn open_region_selector() -> Result<Value, String> {
+fn list_capture_windows() -> Result<Vec<CaptureWindow>, String> {
+    capture_windows()
+}
+
+fn capture_region_preview() -> Result<RegionPreview, String> {
     let (x, y, width, height) = capture_bounds();
     let preview_dir = std::env::temp_dir().join("heukcap");
     fs::create_dir_all(&preview_dir).map_err(|error| error.to_string())?;
@@ -757,13 +848,145 @@ fn open_region_selector() -> Result<Value, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(json!({
-        "x": x,
-        "y": y,
-        "width": width,
-        "height": height,
-        "imagePath": preview_path.to_string_lossy(),
-    }))
+    Ok(RegionPreview {
+        x,
+        y,
+        width,
+        height,
+        image_path: preview_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn open_region_selector() -> Result<RegionPreview, String> {
+    capture_region_preview()
+}
+
+fn capture_screens(app: &tauri::AppHandle) -> Result<Vec<CaptureScreen>, String> {
+    let primary = app.primary_monitor().map_err(|error| error.to_string())?;
+    let mut monitors = app
+        .available_monitors()
+        .map_err(|error| error.to_string())?;
+    monitors.sort_by_key(|monitor| (monitor.position().x, monitor.position().y));
+    let mut screens: Vec<CaptureScreen> = monitors
+        .into_iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let is_primary = primary.as_ref().is_some_and(|candidate| {
+                candidate.position() == monitor.position() && candidate.size() == monitor.size()
+            });
+            CaptureScreen {
+                title: if is_primary {
+                    format!("스크린 {} · 주 모니터", index + 1)
+                } else {
+                    format!("스크린 {}", index + 1)
+                },
+                index,
+                x: monitor.position().x,
+                y: monitor.position().y,
+                width: monitor.size().width,
+                height: monitor.size().height,
+                primary: is_primary,
+            }
+        })
+        .collect();
+    if !screens.iter().any(|screen| screen.primary) {
+        if let Some(first) = screens.first_mut() {
+            first.primary = true;
+            first.title = "스크린 1 · 주 모니터".to_string();
+        }
+    }
+    Ok(screens)
+}
+
+#[tauri::command]
+fn get_capture_selector_payload(
+    state: tauri::State<'_, CaptureSelectorState>,
+) -> Result<Option<CaptureSelectorPayload>, String> {
+    state
+        .0
+        .lock()
+        .map(|payload| payload.clone())
+        .map_err(|_| "화면 선택기 상태 잠금이 손상되었습니다.".to_string())
+}
+
+#[tauri::command]
+fn prepare_capture_selector(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CaptureSelectorState>,
+    mode: String,
+) -> Result<(), String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "흙캡 기본 창을 찾지 못했습니다.".to_string())?;
+    let overlay = app
+        .get_webview_window("capture-selector")
+        .ok_or_else(|| "화면 선택 창을 찾지 못했습니다.".to_string())?;
+
+    main.hide().map_err(|error| error.to_string())?;
+    thread::sleep(Duration::from_millis(180));
+
+    let prepared = (|| -> Result<CaptureSelectorPayload, String> {
+        let preview = capture_region_preview()?;
+        let windows = capture_windows()?;
+        let screens = capture_screens(&app)?;
+        overlay
+            .set_position(PhysicalPosition::new(preview.x, preview.y))
+            .map_err(|error| error.to_string())?;
+        overlay
+            .set_size(PhysicalSize::new(
+                preview.width as u32,
+                preview.height as u32,
+            ))
+            .map_err(|error| error.to_string())?;
+        let payload = CaptureSelectorPayload {
+            mode,
+            preview,
+            windows,
+            screens,
+        };
+        *state
+            .0
+            .lock()
+            .map_err(|_| "화면 선택기 상태 잠금이 손상되었습니다.".to_string())? =
+            Some(payload.clone());
+        overlay.show().map_err(|error| error.to_string())?;
+        overlay.set_focus().map_err(|error| error.to_string())?;
+        overlay
+            .emit("capture-selector-open", payload.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(payload)
+    })();
+
+    match prepared {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = overlay.hide();
+            let _ = main.show();
+            let _ = main.set_focus();
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+fn complete_capture_selector(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CaptureSelectorState>,
+    target: Option<CaptureTarget>,
+) -> Result<(), String> {
+    if let Some(overlay) = app.get_webview_window("capture-selector") {
+        overlay.hide().map_err(|error| error.to_string())?;
+    }
+    if let Ok(mut payload) = state.0.lock() {
+        *payload = None;
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        main.show().map_err(|error| error.to_string())?;
+        main.set_focus().map_err(|error| error.to_string())?;
+    }
+    app.emit_to("main", "capture-selector-result", target)
+        .map_err(|error| error.to_string())
 }
 
 fn checkpoint_recording_events(
@@ -999,6 +1222,7 @@ fn start_recording(
     render_state: tauri::State<'_, RenderState>,
     target: Option<CaptureTarget>,
     project_name: Option<String>,
+    microphone_device: Option<String>,
 ) -> Result<StartResult, String> {
     let mut guard = state
         .0
@@ -1019,6 +1243,9 @@ fn start_recording(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| format!("흙캡 녹화 {}", Local::now().format("%m-%d %H:%M")));
+    let microphone_device = microphone_device
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     fs::create_dir_all(project_dir.join("media")).map_err(|e| e.to_string())?;
     fs::create_dir_all(project_dir.join("events")).map_err(|e| e.to_string())?;
     fs::create_dir_all(project_dir.join("logs")).map_err(|e| e.to_string())?;
@@ -1038,7 +1265,7 @@ fn start_recording(
     });
     let capture_mode = selected.mode.to_lowercase();
     let (origin_x, origin_y, mut width, mut height, input) = match capture_mode.as_str() {
-        "region" => {
+        "region" | "screen" => {
             let (desktop_x, desktop_y, desktop_w, desktop_h) = capture_bounds();
             let (x, y, width, height) = clamp_capture_region(
                 (desktop_x, desktop_y, desktop_w, desktop_h),
@@ -1088,6 +1315,11 @@ fn start_recording(
             "originX": origin_x, "originY": origin_y,
             "width": width, "height": height,
             "fps": 30, "duration": 0.0,
+            "audio": {
+                "enabled": microphone_device.is_some(),
+                "source": "microphone",
+                "device": microphone_device
+            },
             "inProgress": true, "verified": false
         },
         "events": {
@@ -1110,18 +1342,49 @@ fn start_recording(
         "-framerate",
         "30",
     ]);
-    if capture_mode == "region" {
+    if capture_mode == "region" || capture_mode == "screen" {
         command
             .args(["-offset_x", &origin_x.to_string()])
             .args(["-offset_y", &origin_y.to_string()])
             .args(["-video_size", &format!("{width}x{height}")]);
     }
+    command.args(["-thread_queue_size", "1024", "-i", &input]);
+    if let Some(device) = &microphone_device {
+        command
+            .args([
+                "-thread_queue_size",
+                "1024",
+                "-f",
+                "dshow",
+                "-audio_buffer_size",
+                "50",
+                "-i",
+            ])
+            .arg(format!("audio={device}"));
+    }
     let recording_log = fs::File::create(&recording_log_path)
         .map_err(|e| format!("녹화 오류 로그를 만들지 못했습니다: {e}"))?;
+    command.args(["-map", "0:v:0"]);
+    if microphone_device.is_some() {
+        command.args([
+            "-map",
+            "1:a:0",
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+        ]);
+    } else {
+        command.arg("-an");
+    }
     let child = command
-        .args(["-i", &input])
         .args([
-            "-an",
             "-c:v",
             "libx264",
             "-preset",
@@ -1135,7 +1398,7 @@ fn start_recording(
             "-force_key_frames",
             "expr:gte(t,n_forced*10)",
             "-stats_period",
-            "0.5",
+            "0.1",
             "-progress",
         ])
         .arg(&progress_path)
@@ -1148,6 +1411,8 @@ fn start_recording(
             "1",
             "-segment_format",
             "matroska",
+            "-flush_packets",
+            "1",
         ])
         .arg(&segment_pattern)
         .stdin(Stdio::piped())
@@ -1208,6 +1473,7 @@ fn start_recording(
         progress_path,
         project_name,
         capture_mode: capture_mode.clone(),
+        microphone_device,
         child,
         _job: job,
         started,
@@ -1523,6 +1789,11 @@ fn stop_recording(
         "originX": session.origin_x, "originY": session.origin_y,
         "width": session.width, "height": session.height,
         "fps": 30, "duration": duration,
+        "audio": {
+            "enabled": session.microphone_device.is_some(),
+            "source": "microphone",
+            "device": session.microphone_device
+        },
         "pointerTimeOffset": event_time_offset,
         "inProgress": false, "verified": session.verified,
         "recovered": warning.is_some()
@@ -1554,6 +1825,7 @@ fn stop_recording(
         fps: 30,
         pointer_samples: pointer.len(),
         clicks: clicks.len(),
+        has_audio: session.microphone_device.is_some(),
         warning,
     })
 }
@@ -1855,6 +2127,7 @@ fn project_payload(project_dir: &Path) -> Result<Value, String> {
             "pointerSamples": pointers.as_array().map(Vec::len).unwrap_or(0),
             "clicks": clicks.as_array().map(Vec::len).unwrap_or(0),
             "captureMode": capture.get("mode").and_then(Value::as_str).unwrap_or("full"),
+            "hasAudio": capture.pointer("/audio/enabled").and_then(Value::as_bool).unwrap_or(false),
         },
         "name": manifest.get("name").and_then(Value::as_str).unwrap_or("이름 없는 프로젝트"),
         "createdAt": manifest.get("createdAt").and_then(Value::as_str).unwrap_or(""),
@@ -1933,6 +2206,7 @@ fn list_projects() -> Result<Value, String> {
                 "width": capture.get("width").and_then(Value::as_i64).unwrap_or(0),
                 "height": capture.get("height").and_then(Value::as_i64).unwrap_or(0),
                 "captureMode": capture.get("mode").and_then(Value::as_str).unwrap_or("full"),
+                "hasAudio": capture.pointer("/audio/enabled").and_then(Value::as_bool).unwrap_or(false),
                 "clicks": click_count,
                 "saved": path.join("edit.json").exists(),
                 "inProgress": in_progress,
@@ -2272,6 +2546,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_only_directshow_audio_devices() {
+        let output = r#"[dshow @ 0001] "Logi Camera" (video)
+[dshow @ 0001]   Alternative name "@device_pnp_camera"
+[dshow @ 0001] "마이크(Logi C270 HD WebCam)" (audio)
+[dshow @ 0001]   Alternative name "@device_cm_logi"
+[dshow @ 0001] "마이크(Realtek(R) Audio)" (audio)"#;
+        assert_eq!(
+            parse_dshow_audio_devices(output),
+            vec![
+                AudioDevice {
+                    name: "마이크(Logi C270 HD WebCam)".to_string()
+                },
+                AudioDevice {
+                    name: "마이크(Realtek(R) Audio)".to_string()
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn only_calls_verified_recording_stalled_after_progress_stops() {
         assert!(!recording_is_stalled(
             Duration::from_secs(20),
@@ -2411,8 +2705,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(RecorderState::default())
         .manage(RenderState::default())
+        .manage(CaptureSelectorState::default())
         .setup(|app| {
             initialize_bundled_runtime(app.handle()).map_err(std::io::Error::other)?;
+            thread::spawn(|| {
+                let _ = find_ffmpeg();
+            });
             close_recording_indicator(app.handle());
             Ok(())
         })
@@ -2424,11 +2722,30 @@ pub fn run() {
                 {
                     let _ = indicator.destroy();
                 }
+                if let Some(selector) = window.app_handle().get_webview_window("capture-selector") {
+                    let _ = selector.destroy();
+                }
+            }
+            if window.label() == "capture-selector" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    restore_main_window(window.app_handle());
+                    let _ = window.app_handle().emit_to(
+                        "main",
+                        "capture-selector-result",
+                        Option::<CaptureTarget>::None,
+                    );
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
             list_capture_windows,
+            list_audio_devices,
             open_region_selector,
+            get_capture_selector_payload,
+            prepare_capture_selector,
+            complete_capture_selector,
             start_recording,
             recording_status,
             request_stop_recording,

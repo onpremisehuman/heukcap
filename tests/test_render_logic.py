@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from render_project import (  # noqa: E402
+    audio_filter_for_intervals,
     camera_at,
     draw_click_effect,
     draw_cursor,
@@ -84,6 +85,13 @@ class RenderLogicTests(unittest.TestCase):
             ]
         }
         self.assertEqual(sequence_intervals(edit, 10.0), [(5.0, 7.5), (1.0, 3.0)])
+
+    def test_audio_filter_follows_clip_order_and_trims(self):
+        expression = audio_filter_for_intervals([(5.0, 7.5), (1.0, 3.0)])
+        self.assertIn("atrim=start=5.000000:end=7.500000", expression)
+        self.assertIn("atrim=start=1.000000:end=3.000000", expression)
+        self.assertIn("[a0][a1]concat=n=2:v=0:a=1[ajoined]", expression)
+        self.assertTrue(expression.endswith("[ajoined]apad,atrim=duration=4.500000,asetpts=PTS-STARTPTS[aout]"))
 
     def test_render_progress_is_atomic_and_complete(self):
         with tempfile.TemporaryDirectory() as directory:

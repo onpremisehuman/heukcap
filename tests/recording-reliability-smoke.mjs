@@ -33,15 +33,17 @@ await page.addInitScript((payload) => {
   let failed = false;
   const callbacks = new Map();
   window.__setRecorderFailure = () => { failed = true; };
+  window.__recordingStartArgs = null;
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
     transformCallback(callback) { const id = callbackId++; callbacks.set(id, callback); return id; },
     unregisterCallback(id) { callbacks.delete(id); },
     convertFileSrc(filePath) { return `/@fs/${String(filePath).replaceAll("\\", "/")}`; },
-    async invoke(command) {
+    async invoke(command, args) {
       if (command === "recover_incomplete_projects") return { recovered: 0, pending: 0, failed: [] };
       if (command === "list_projects") return [];
-      if (command === "start_recording") return { projectDir: payload.loaded.project.projectDir, captureMode: "full", width: 1280, height: 720, originX: 0, originY: 0 };
+      if (command === "list_audio_devices") return [{ name: "QA 마이크" }];
+      if (command === "start_recording") { window.__recordingStartArgs = args; return { projectDir: payload.loaded.project.projectDir, captureMode: "full", width: 1280, height: 720, originX: 0, originY: 0 }; }
       if (command === "recording_status") {
         statusCalls += 1;
         if (failed) return { active: false, verified: true, stopRequested: true, elapsed: 1.8, segments: 1, bytesWritten: 24000, health: "failed", error: "합성 QA 저장 중단" };
@@ -58,11 +60,18 @@ await page.addInitScript((payload) => {
 }, { loaded });
 
 await page.goto(baseUrl, { waitUntil: "networkidle" });
+await page.waitForFunction(() => window.localStorage.getItem("heukcap-microphone") === "QA 마이크");
+await page.getByRole("button", { name: "녹화 대상 선택" }).click();
+await page.getByLabel("녹음할 마이크").selectOption("QA 마이크");
+const audioPickerScreenshot = path.resolve("docs/screenshots/audio-capture-picker.png");
+await page.screenshot({ path: audioPickerScreenshot, fullPage: true });
+await page.getByRole("button", { name: "녹화 대상 선택" }).click();
 await page.getByRole("button", { name: "녹화 시작" }).click();
-await page.getByText("실제 영상 저장을 확인하는 중").waitFor({ timeout: 5000 });
-if (await page.getByText(/녹화 중 · 실제 저장 확인됨/).count()) throw new Error("unverified recorder was presented as recording");
+await page.getByText("녹화 신호 확인 중").waitFor({ timeout: 5000 });
+if (await page.getByText(/녹화 중 · 저장 확인됨/).count()) throw new Error("unverified recorder was presented as recording");
 await page.getByRole("button", { name: /종료/ }).waitFor({ timeout: 5000 });
-await page.getByText(/녹화 중 · 실제 저장 확인됨/).waitFor();
+await page.getByText(/녹화 중 · 저장 확인됨/).waitFor();
+if (await page.evaluate(() => window.__recordingStartArgs?.microphoneDevice) !== "QA 마이크") throw new Error("selected microphone was not passed to recorder");
 
 await page.evaluate(() => window.__setRecorderFailure());
 await page.getByText(/녹화 이상 감지 · 합성 QA 저장 중단/).waitFor({ timeout: 5000 });
@@ -99,5 +108,5 @@ const indicatorScreenshot = path.resolve("tests/recording-indicator-reliability.
 await indicatorPage.screenshot({ path: indicatorScreenshot });
 
 await browser.close();
-console.log(JSON.stringify({ consoleErrors, failedRequests, screenshot, indicatorScreenshot }, null, 2));
+console.log(JSON.stringify({ consoleErrors, failedRequests, screenshot, indicatorScreenshot, audioPickerScreenshot }, null, 2));
 if (consoleErrors.length || failedRequests.length) throw new Error("console/network error");

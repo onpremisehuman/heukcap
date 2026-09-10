@@ -20,6 +20,10 @@ src-tauri/runtime/
 release/
 reports/
 
+# Local release packages and generated README backups
+/배포본/
+/.markdown-desk-backups/
+
 # Python caches
 __pycache__/
 *.py[cod]

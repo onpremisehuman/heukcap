@@ -46,8 +46,23 @@ def write_render_progress(
     os.replace(temporary, path)
 
 
-def next_export_path(exports: Path, export_date: date | None = None) -> Path:
-    """Return the next dated Korean export name without overwriting prior renders."""
+def safe_export_name(value: object) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value or "")).strip().rstrip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:100].strip()
+
+
+def next_export_path(exports: Path, project_name: str = "", export_date: date | None = None) -> Path:
+    """Return a project-named export path without overwriting prior renders."""
+    safe_name = safe_export_name(project_name)
+    if safe_name:
+        direct = exports / f"{safe_name}.mp4"
+        if not direct.exists():
+            return direct
+        index = 2
+        while (exports / f"{safe_name}_{index:03d}.mp4").exists():
+            index += 1
+        return exports / f"{safe_name}_{index:03d}.mp4"
     date_stamp = (export_date or date.today()).strftime("%Y%m%d")
     prefix = f"흙캡_녹화_{date_stamp}_"
     pattern = re.compile(rf"^{re.escape(prefix)}(\d{{3,}})\.mp4$")
@@ -112,6 +127,10 @@ def source_time_at(output_time: float, intervals: list[tuple[float, float]]) -> 
     return intervals[-1][1] - 1e-4
 
 
+def export_speed(edit: dict) -> float:
+    return max(1.0, min(4.0, float(edit.get("exportSpeed", 1.0))))
+
+
 def sequence_intervals(edit: dict, duration: float) -> list[tuple[float, float]]:
     clips = list(edit.get("clips", []))
     if clips:
@@ -143,7 +162,13 @@ def media_has_audio(path: Path) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
-def audio_filter_for_intervals(intervals: list[tuple[float, float]], input_index: int = 1) -> str:
+def audio_filter_for_intervals(
+    intervals: list[tuple[float, float]],
+    input_index: int = 1,
+    gain: float = 1.0,
+    muted: bool = False,
+    speed: float = 1.0,
+) -> str:
     filters = []
     labels = []
     for index, (start, end) in enumerate(intervals):
@@ -157,10 +182,22 @@ def audio_filter_for_intervals(intervals: list[tuple[float, float]], input_index
     if len(labels) > 1:
         filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[ajoined]")
         joined_label = "[ajoined]"
-    output_duration = sum(end - start for start, end in intervals)
-    filters.append(
-        f"{joined_label}apad,atrim=duration={output_duration:.6f},asetpts=PTS-STARTPTS[aout]"
-    )
+    safe_speed = max(1.0, min(4.0, float(speed)))
+    output_duration = sum(end - start for start, end in intervals) / safe_speed
+    output_filters = []
+    if abs(safe_speed - 1.0) > 0.0001:
+        remaining_speed = safe_speed
+        while remaining_speed > 2.0 + 0.0001:
+            output_filters.append("atempo=2.000000")
+            remaining_speed /= 2.0
+        output_filters.append(f"atempo={remaining_speed:.6f}")
+    output_filters.extend(["apad", f"atrim=duration={output_duration:.6f}", "asetpts=PTS-STARTPTS"])
+    safe_gain = max(0.0, min(1.0, float(gain)))
+    if muted or safe_gain <= 0.0001:
+        output_filters.append("volume=0")
+    elif abs(safe_gain - 1.0) > 0.0001:
+        output_filters.append(f"volume={safe_gain:.4f}")
+    filters.append(f"{joined_label}{','.join(output_filters)}[aout]")
     return ";".join(filters)
 
 
@@ -182,6 +219,11 @@ def pointer_at(times: np.ndarray, positions: np.ndarray, time_s: float) -> np.nd
     span = max(1e-6, times[index + 1] - times[index])
     amount = max(0.0, min(1.0, (time_s - times[index]) / span))
     return positions[index] * (1.0 - amount) + positions[index + 1] * amount
+
+
+def cursor_render_time(source_time: float, edit: dict) -> float:
+    delay = max(0.0, min(0.3, float(edit.get("cursorTimeOffset", 0.0))))
+    return max(0.0, source_time - delay)
 
 
 def generate_zoom_segments(
@@ -247,8 +289,9 @@ def camera_at(
     source_h: int,
     zoom_in_duration: float = 0.42,
     zoom_out_duration: float = 0.55,
+    base_center: tuple[float, float] | None = None,
 ) -> tuple[float, float, float]:
-    center = np.array([source_w / 2.0, source_h / 2.0], dtype=np.float64)
+    center = np.array(base_center or (source_w / 2.0, source_h / 2.0), dtype=np.float64)
     zoom = 1.0
     best_amount = 0.0
     for item in segments:
@@ -452,6 +495,29 @@ def parse_subtitle_runs(text: str) -> list[tuple[str, bool]]:
     ]
 
 
+def load_subtitle_font(edit: dict, font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    selected = str(edit.get("subtitleFont", "malgunBold"))
+    font_options = {
+        "malgunBold": (Path("C:/Windows/Fonts/malgunbd.ttf"), 0),
+        "malgun": (Path("C:/Windows/Fonts/malgun.ttf"), 0),
+        "gulim": (Path("C:/Windows/Fonts/gulim.ttc"), 0),
+        "batang": (Path("C:/Windows/Fonts/batang.ttc"), 0),
+        "gungsuh": (Path("C:/Windows/Fonts/batang.ttc"), 2),
+    }
+    candidates = [font_options.get(selected), font_options["malgunBold"], font_options["malgun"]]
+    for option in candidates:
+        if not option:
+            continue
+        path, index = option
+        if not path.exists():
+            continue
+        try:
+            return ImageFont.truetype(str(path), font_size, index=index)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
 def draw_subtitle(frame: np.ndarray, subtitle: dict, edit: dict) -> np.ndarray:
     text = str(subtitle.get("text", "")).strip()
     if not text:
@@ -465,13 +531,7 @@ def draw_subtitle(frame: np.ndarray, subtitle: dict, edit: dict) -> np.ndarray:
     image = Image.fromarray(rgba)
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font_path = Path("C:/Windows/Fonts/malgunbd.ttf")
-    if not font_path.exists():
-        font_path = Path("C:/Windows/Fonts/malgun.ttf")
-    try:
-        font = ImageFont.truetype(str(font_path), font_size)
-    except OSError:
-        font = ImageFont.load_default()
+    font = load_subtitle_font(edit, font_size)
 
     outline_width = max(0, min(8, int(edit.get("subtitleOutlineWidth", 1))))
     text_color = color_rgba(str(edit.get("subtitleColor", "#ffffff")))
@@ -527,9 +587,12 @@ def draw_subtitle(frame: np.ndarray, subtitle: dict, edit: dict) -> np.ndarray:
         draw.rounded_rectangle((left + pad_x // 2, bottom - line_size, right - pad_x // 2, bottom), radius=line_size // 2, fill=accent_color)
 
     y = top + pad_y - reference_bbox[1]
+    alignment = str(edit.get("subtitleAlignment", "center"))
     for line_runs, line_width in zip(runs, line_widths):
-        if style in ("lowerThird", "bubble"):
+        if alignment == "left":
             x = left + pad_x
+        elif alignment == "right":
+            x = left + box_width - pad_x - line_width
         else:
             x = left + (box_width - line_width) / 2
         for part, emphasized in line_runs:
@@ -575,16 +638,32 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     intervals = sequence_intervals(edit, duration)
     if not intervals:
         raise RuntimeError("All footage has been cut.")
-    output_duration = sum(end - start for start, end in intervals)
+    render_speed = export_speed(edit)
+    output_duration = sum(end - start for start, end in intervals) / render_speed
     has_audio = media_has_audio(screen_path)
     expects_audio = bool(manifest.get("capture", {}).get("audio", {}).get("enabled", False))
     if expects_audio and not has_audio:
         raise RuntimeError("마이크 음성이 포함된 원본이어야 하지만 오디오 스트림을 찾지 못했습니다.")
+    audio_gain = max(0.0, min(1.0, float(edit.get("audioGain", 1.0))))
+    audio_muted = bool(edit.get("audioMuted", False))
 
     output_w = int(edit.get("outputWidth", 1920))
     output_h = int(edit.get("outputHeight", 1080))
     output_w -= output_w % 2
     output_h -= output_h % 2
+    crop_left = max(0.0, min(0.45, float(edit.get("cropLeft", 0.0))))
+    crop_right = max(0.0, min(0.45, float(edit.get("cropRight", 0.0))))
+    crop_top = max(0.0, min(0.45, float(edit.get("cropTop", 0.0))))
+    crop_bottom = max(0.0, min(0.45, float(edit.get("cropBottom", 0.0))))
+    if crop_left + crop_right > 0.8:
+        crop_right = max(0.0, 0.8 - crop_left)
+    if crop_top + crop_bottom > 0.8:
+        crop_bottom = max(0.0, 0.8 - crop_top)
+    source_crop_x = source_w * crop_left
+    source_crop_y = source_h * crop_top
+    source_crop_w = max(2.0, source_w * (1.0 - crop_left - crop_right))
+    source_crop_h = max(2.0, source_h * (1.0 - crop_top - crop_bottom))
+
     padding = max(0.0, min(0.25, float(edit.get("padding", 0.075))))
     available_w = max(2, int(output_w * (1.0 - 2.0 * padding)))
     available_h = max(2, int(output_h * (1.0 - 2.0 * padding)))
@@ -594,9 +673,9 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     if video_fit == "cover":
         viewport_w, viewport_h = available_w, available_h
     else:
-        contain = min(available_w / source_w, available_h / source_h)
-        viewport_w = max(2, int(source_w * contain))
-        viewport_h = max(2, int(source_h * contain))
+        contain = min(available_w / source_crop_w, available_h / source_crop_h)
+        viewport_w = max(2, int(source_crop_w * contain))
+        viewport_h = max(2, int(source_crop_h * contain))
     viewport_w -= viewport_w % 2
     viewport_h -= viewport_h % 2
     viewport_x = (output_w - viewport_w) // 2
@@ -604,16 +683,16 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
 
     if video_fit == "cover":
         viewport_aspect = viewport_w / viewport_h
-        source_aspect = source_w / source_h
+        source_aspect = source_crop_w / source_crop_h
         if source_aspect > viewport_aspect:
-            base_crop_h = float(source_h)
+            base_crop_h = source_crop_h
             base_crop_w = base_crop_h * viewport_aspect
         else:
-            base_crop_w = float(source_w)
+            base_crop_w = source_crop_w
             base_crop_h = base_crop_w / viewport_aspect
     else:
-        base_crop_w = float(source_w)
-        base_crop_h = float(source_h)
+        base_crop_w = source_crop_w
+        base_crop_h = source_crop_h
 
     background = gradient_background(
         output_w, output_h, str(edit.get("backgroundA", "#111827")), str(edit.get("backgroundB", "#4f46e5"))
@@ -636,8 +715,13 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     zoom_out_duration = max(0.1, min(2.0, float(edit.get("zoomOutDuration", 0.55))))
     segments = list(edit.get("zooms", []))
     if not segments and bool(edit.get("autoZoom", True)):
+        disabled_zoom_indices = {
+            int(index) for index in edit.get("disabledZooms", [])
+            if isinstance(index, (int, float)) or str(index).isdigit()
+        }
+        zoom_clicks = [event for index, event in enumerate(clicks) if index not in disabled_zoom_indices]
         segments = generate_zoom_segments(
-            clicks,
+            zoom_clicks,
             duration,
             zoom_level,
             zoom_in_duration,
@@ -655,7 +739,8 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
 
     exports = project_dir / "exports"
     exports.mkdir(parents=True, exist_ok=True)
-    output_path = next_export_path(exports)
+    final_output_path = next_export_path(exports, str(edit.get("projectName") or manifest.get("name") or ""))
+    output_path = final_output_path.with_name(f"{final_output_path.stem}.partial.mp4")
     command = [
         os.environ.get("HEUKCAP_FFMPEG", "ffmpeg"),
         "-y", "-hide_banner", "-loglevel", "error",
@@ -665,7 +750,7 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     if has_audio:
         command.extend([
             "-i", str(screen_path),
-            "-filter_complex", audio_filter_for_intervals(intervals),
+            "-filter_complex", audio_filter_for_intervals(intervals, gain=audio_gain, muted=audio_muted, speed=render_speed),
             "-map", "0:v:0", "-map", "[aout]",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         ])
@@ -688,7 +773,8 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
     try:
         for output_index in range(output_frames):
             output_time = output_index / output_fps
-            source_time = source_time_at(output_time, intervals)
+            edit_time = output_time * render_speed
+            source_time = source_time_at(edit_time, intervals)
             source_index = min(frame_count - 1, max(0, int(round(source_time * source_fps))))
             if source_index != last_source_frame + 1:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, source_index)
@@ -705,17 +791,18 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
                 source_h,
                 zoom_in_duration,
                 zoom_out_duration,
+                (source_crop_x + source_crop_w / 2.0, source_crop_y + source_crop_h / 2.0),
             )
             crop_w = base_crop_w / zoom
             crop_h = base_crop_h / zoom
-            left = max(0.0, min(source_w - crop_w, center_x - crop_w / 2.0))
-            top = max(0.0, min(source_h - crop_h, center_y - crop_h / 2.0))
-            right = min(source_w, left + crop_w)
-            bottom = min(source_h, top + crop_h)
+            left = max(source_crop_x, min(source_crop_x + source_crop_w - crop_w, center_x - crop_w / 2.0))
+            top = max(source_crop_y, min(source_crop_y + source_crop_h - crop_h, center_y - crop_h / 2.0))
+            right = min(source_crop_x + source_crop_w, left + crop_w)
+            bottom = min(source_crop_y + source_crop_h, top + crop_h)
             crop = frame[int(top):max(int(top) + 1, int(bottom)), int(left):max(int(left) + 1, int(right))]
             screen = cv2.resize(crop, (viewport_w, viewport_h), interpolation=cv2.INTER_LINEAR)
 
-            pointer = pointer_at(pointer_times, pointer_positions, source_time)
+            pointer = pointer_at(pointer_times, pointer_positions, cursor_render_time(source_time, edit))
             px = int((pointer[0] - left) / max(1.0, crop_w) * viewport_w)
             py = int((pointer[1] - top) / max(1.0, crop_h) * viewport_h)
             click_index = bisect.bisect_right(click_times, source_time) - 1
@@ -731,7 +818,7 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
             destination = canvas[viewport_y:viewport_y + viewport_h, viewport_x:viewport_x + viewport_w]
             alpha = mask.astype(np.float32)[:, :, None] / 255.0
             destination[:] = (screen.astype(np.float32) * alpha + destination.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
-            subtitle = active_subtitle(subtitles, output_time)
+            subtitle = active_subtitle(subtitles, edit_time)
             if subtitle:
                 canvas = draw_subtitle(canvas, subtitle, edit)
             encoder.stdin.write(canvas.tobytes())
@@ -746,8 +833,9 @@ def render(project_dir: Path, edit_path: Path | None = None) -> Path:
         raise RuntimeError(f"FFmpeg encoder exited with code {return_code}")
     if frame_error:
         raise RuntimeError(frame_error)
-    write_render_progress(progress_path, "complete", output_frames, output_frames, output=str(output_path))
-    return output_path
+    output_path.replace(final_output_path)
+    write_render_progress(progress_path, "complete", output_frames, output_frames, output=str(final_output_path))
+    return final_output_path
 
 
 def main() -> int:
@@ -761,6 +849,8 @@ def main() -> int:
         print(str(output))
         return 0
     except Exception as error:  # surfaced verbatim in the Tauri UI
+        for partial in (project_dir / "exports").glob("*.partial.mp4"):
+            partial.unlink(missing_ok=True)
         try:
             progress_path = project_dir / "render.progress.json"
             previous = read_json(progress_path, {})

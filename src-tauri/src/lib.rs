@@ -9,13 +9,16 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime},
 };
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
+
+#[cfg(windows)]
+mod wgc_capture;
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -210,6 +213,11 @@ struct RecordingSession {
     stop_requested: Arc<AtomicBool>,
     ffmpeg_stdin: Arc<Mutex<Option<ChildStdin>>>,
     tracker: Option<thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    wgc_capture: Option<wgc_capture::WgcCapture>,
+    #[cfg(windows)]
+    video_writer: Option<thread::JoinHandle<Result<(), String>>>,
+    shared_capture_clock: bool,
     ended_elapsed: Option<f64>,
     failure: Option<String>,
 }
@@ -218,7 +226,24 @@ struct RecordingSession {
 struct RecorderState(Arc<Mutex<Option<RecordingSession>>>);
 
 #[derive(Default)]
-struct RenderState(AtomicBool);
+struct RenderControl {
+    active: AtomicBool,
+    pid: AtomicU32,
+    cancel_requested: AtomicBool,
+}
+
+#[derive(Default)]
+struct RenderState(Arc<RenderControl>);
+
+#[derive(Default)]
+struct TranscriptionControl {
+    active: AtomicBool,
+    pid: AtomicU32,
+    cancel_requested: AtomicBool,
+}
+
+#[derive(Default)]
+struct TranscriptionState(Arc<TranscriptionControl>);
 
 #[derive(Default)]
 struct CaptureSelectorState(Mutex<Option<CaptureSelectorPayload>>);
@@ -289,6 +314,7 @@ fn initialize_bundled_runtime(app: &tauri::AppHandle) -> Result<(), String> {
         root.join("ffmpeg.exe"),
         root.join("ffprobe.exe"),
         root.join("python").join("python.exe"),
+        root.join("whisper").join("whisper-cli.exe"),
         root.join("runtime-manifest.json"),
     ];
     if let Some(missing) = required.iter().find(|path| !path.is_file()) {
@@ -783,6 +809,87 @@ fn clamp_capture_region(
     (x, y, width, height)
 }
 
+fn recording_video_filter(capture_mode: &str) -> Option<&'static str> {
+    (capture_mode == "window").then_some("crop=trunc(iw/2)*2:trunc(ih/2)*2")
+}
+
+#[cfg(windows)]
+fn start_wgc_with_window_fallback(
+    request: wgc_capture::CaptureRequest,
+) -> Result<(Option<wgc_capture::WgcCapture>, Option<String>), String> {
+    match wgc_capture::start(request.clone()) {
+        Ok(capture) => Ok((Some(capture), None)),
+        Err(error) if request.mode == "window" => Ok((None, Some(error))),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn spawn_wgc_video_writer(
+    frames: crossbeam_channel::Receiver<wgc_capture::CapturedFrame>,
+    pool: wgc_capture::FramePool,
+    mut stdin: ChildStdin,
+    running: Arc<AtomicBool>,
+    epoch: Instant,
+    fps: u32,
+) -> thread::JoinHandle<Result<(), String>> {
+    thread::spawn(move || {
+        let fps = fps.max(1);
+        let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let mut next_slot = 0_u64;
+        let mut last_frame: Option<Vec<u8>> = None;
+
+        let write_frame = |stdin: &mut ChildStdin, data: &[u8]| -> Result<(), String> {
+            stdin
+                .write_all(data)
+                .map_err(|error| format!("WGC 화면 프레임을 인코더에 쓰지 못했습니다: {error}"))
+        };
+
+        while running.load(Ordering::Relaxed) {
+            match frames.recv_timeout(frame_interval / 2) {
+                Ok(frame) => {
+                    let target_slot = (frame.timestamp.as_secs_f64() * f64::from(fps))
+                        .round()
+                        .max(0.0) as u64;
+                    if target_slot < next_slot {
+                        if let Some(previous) = last_frame.replace(frame.data) {
+                            pool.put(previous);
+                        }
+                        continue;
+                    }
+                    if let Some(previous) = &last_frame {
+                        for _ in next_slot..target_slot {
+                            write_frame(&mut stdin, previous)?;
+                        }
+                    }
+                    write_frame(&mut stdin, &frame.data)?;
+                    next_slot = target_slot + 1;
+                    if let Some(previous) = last_frame.replace(frame.data) {
+                        pool.put(previous);
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    let target_slot = (epoch.elapsed().as_secs_f64() * f64::from(fps))
+                        .floor()
+                        .max(0.0) as u64;
+                    if let Some(previous) = &last_frame {
+                        while next_slot <= target_slot && running.load(Ordering::Relaxed) {
+                            write_frame(&mut stdin, previous)?;
+                            next_slot += 1;
+                        }
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(frame) = last_frame {
+            pool.put(frame);
+        }
+        let _ = stdin.flush();
+        Ok(())
+    })
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !IsWindowVisible(hwnd).as_bool() {
@@ -1100,6 +1207,7 @@ fn spawn_tracker(
             let f9 = unsafe { GetAsyncKeyState(VK_F9.0 as i32) } < 0;
             if f9 && !previous_f9 {
                 stop_requested.store(true, Ordering::Relaxed);
+                running.store(false, Ordering::Relaxed);
                 if let Ok(mut stdin_guard) = ffmpeg_stdin.lock() {
                     if let Some(mut stdin) = stdin_guard.take() {
                         let _ = stdin.write_all(b"q\n");
@@ -1172,11 +1280,15 @@ fn spawn_recording_watchdog(app: tauri::AppHandle, recorder: Arc<Mutex<Option<Re
             }
             if !session.verified && session.last_progress_seconds >= 0.05 && bytes_written > 0 {
                 session.verified = true;
-                let event_time_offset = recording_event_time_offset(
-                    session.started_at,
-                    &session.progress_path,
-                    session.last_progress_seconds,
-                );
+                let event_time_offset = if session.shared_capture_clock {
+                    0.0
+                } else {
+                    recording_event_time_offset(
+                        session.started_at,
+                        &session.progress_path,
+                        session.last_progress_seconds,
+                    )
+                };
                 session.event_time_offset = Some(event_time_offset);
                 let manifest_path = session.project_dir.join("project.json");
                 let mut manifest = read_json_value(&manifest_path, json!({}));
@@ -1247,6 +1359,7 @@ fn start_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, RecorderState>,
     render_state: tauri::State<'_, RenderState>,
+    transcription_state: tauri::State<'_, TranscriptionState>,
     target: Option<CaptureTarget>,
     project_name: Option<String>,
     microphone_device: Option<String>,
@@ -1258,8 +1371,11 @@ fn start_recording(
     if guard.is_some() {
         return Err("이미 녹화 중입니다.".to_string());
     }
-    if render_state.0.load(Ordering::Acquire) {
+    if render_state.0.active.load(Ordering::Acquire) {
         return Err("영상 렌더링이 끝난 뒤 녹화를 시작해 주세요.".to_string());
+    }
+    if transcription_state.0.active.load(Ordering::Acquire) {
+        return Err("로컬 자막 작업이 끝난 뒤 녹화를 시작해 주세요.".to_string());
     }
     let ffmpeg = find_ffmpeg()?;
     let project_root = default_project_root()?;
@@ -1326,6 +1442,51 @@ fn start_recording(
     width -= width.rem_euclid(2);
     height -= height.rem_euclid(2);
 
+    #[cfg(windows)]
+    let (wgc_capture, wgc_fallback_reason) = if capture_mode != "full" {
+        let result = start_wgc_with_window_fallback(wgc_capture::CaptureRequest {
+            mode: capture_mode.clone(),
+            window_handle: selected.handle,
+            x: origin_x,
+            y: origin_y,
+            width,
+            height,
+            fps: 30,
+        });
+        match result {
+            Ok((capture, fallback_reason)) => {
+                if let Some(error) = &fallback_reason {
+                    eprintln!("WGC 창 캡처 시작 실패, gdigrab으로 전환: {error}");
+                }
+                (capture, fallback_reason)
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&project_dir);
+                return Err(error);
+            }
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(windows)]
+    if let Some(capture) = &wgc_capture {
+        width = capture.width;
+        height = capture.height;
+    }
+    #[cfg(windows)]
+    let using_wgc = wgc_capture.is_some();
+    #[cfg(not(windows))]
+    let using_wgc = false;
+    #[cfg(not(windows))]
+    let wgc_fallback_reason: Option<String> = None;
+    let capture_engine = if using_wgc {
+        "windows-graphics-capture"
+    } else if wgc_fallback_reason.is_some() {
+        "ffmpeg-gdigrab-window-fallback"
+    } else {
+        "ffmpeg-gdigrab"
+    };
+
     let created_at = now.to_rfc3339();
     let mut draft_manifest = json!({
         "schemaVersion": 2,
@@ -1342,6 +1503,8 @@ fn start_recording(
             "originX": origin_x, "originY": origin_y,
             "width": width, "height": height,
             "fps": 30, "duration": 0.0,
+            "engine": capture_engine,
+            "wgcFallbackReason": wgc_fallback_reason,
             "audio": {
                 "enabled": microphone_device.is_some(),
                 "source": "microphone",
@@ -1357,25 +1520,32 @@ fn start_recording(
     write_json_checkpoint(&project_dir.join("project.json"), &draft_manifest)?;
 
     let mut command = hidden_command(ffmpeg);
-    command.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-f",
-        "gdigrab",
-        "-draw_mouse",
-        "0",
-        "-framerate",
-        "30",
-    ]);
-    if capture_mode == "region" || capture_mode == "screen" {
-        command
-            .args(["-offset_x", &origin_x.to_string()])
-            .args(["-offset_y", &origin_y.to_string()])
-            .args(["-video_size", &format!("{width}x{height}")]);
+    command.args(["-y", "-hide_banner", "-loglevel", "warning"]);
+    if using_wgc {
+        command.args([
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "bgra",
+            "-video_size",
+            &format!("{width}x{height}"),
+            "-framerate",
+            "30",
+            "-thread_queue_size",
+            "1024",
+            "-i",
+            "pipe:0",
+        ]);
+    } else {
+        command.args(["-f", "gdigrab", "-draw_mouse", "0", "-framerate", "30"]);
+        if capture_mode == "region" || capture_mode == "screen" {
+            command
+                .args(["-offset_x", &origin_x.to_string()])
+                .args(["-offset_y", &origin_y.to_string()])
+                .args(["-video_size", &format!("{width}x{height}")]);
+        }
+        command.args(["-thread_queue_size", "1024", "-i", &input]);
     }
-    command.args(["-thread_queue_size", "1024", "-i", &input]);
     if let Some(device) = &microphone_device {
         command
             .args([
@@ -1409,6 +1579,11 @@ fn start_recording(
         ]);
     } else {
         command.arg("-an");
+    }
+    if !using_wgc {
+        if let Some(filter) = recording_video_filter(&capture_mode) {
+            command.args(["-vf", filter]);
+        }
     }
     let child = command
         .args([
@@ -1471,14 +1646,40 @@ fn start_recording(
             return Err(error);
         }
     };
-    let ffmpeg_stdin = Arc::new(Mutex::new(child.stdin.take()));
-
+    #[cfg(windows)]
+    let started = wgc_capture
+        .as_ref()
+        .map(|capture| capture.epoch)
+        .unwrap_or_else(Instant::now);
+    #[cfg(not(windows))]
     let started = Instant::now();
     let started_at = SystemTime::now();
     let pointer = Arc::new(Mutex::new(Vec::new()));
     let clicks = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicBool::new(true));
     let stop_requested = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let video_writer = if let Some(capture) = &wgc_capture {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "WGC 인코더 입력 파이프를 열지 못했습니다.".to_string())?;
+        Some(spawn_wgc_video_writer(
+            capture.frames.clone(),
+            capture.pool.clone(),
+            stdin,
+            running.clone(),
+            capture.epoch,
+            30,
+        ))
+    } else {
+        None
+    };
+    let ffmpeg_stdin = Arc::new(Mutex::new(if using_wgc {
+        None
+    } else {
+        child.stdin.take()
+    }));
     let tracker = spawn_tracker(
         app.clone(),
         started,
@@ -1519,6 +1720,11 @@ fn start_recording(
         stop_requested,
         ffmpeg_stdin,
         tracker: Some(tracker),
+        #[cfg(windows)]
+        wgc_capture,
+        #[cfg(windows)]
+        video_writer,
+        shared_capture_clock: using_wgc,
         ended_elapsed: None,
         failure: None,
     });
@@ -1540,6 +1746,7 @@ fn start_recording(
 
 fn request_session_stop(session: &RecordingSession) {
     session.stop_requested.store(true, Ordering::Relaxed);
+    session.running.store(false, Ordering::Relaxed);
     if let Ok(mut stdin_guard) = session.ffmpeg_stdin.lock() {
         if let Some(mut stdin) = stdin_guard.take() {
             let _ = stdin.write_all(b"q\n");
@@ -1585,11 +1792,15 @@ fn recording_status(
             }
             if !session.verified && session.last_progress_seconds >= 0.05 && bytes_written > 0 {
                 session.verified = true;
-                let event_time_offset = recording_event_time_offset(
-                    session.started_at,
-                    &session.progress_path,
-                    session.last_progress_seconds,
-                );
+                let event_time_offset = if session.shared_capture_clock {
+                    0.0
+                } else {
+                    recording_event_time_offset(
+                        session.started_at,
+                        &session.progress_path,
+                        session.last_progress_seconds,
+                    )
+                };
                 session.event_time_offset = Some(event_time_offset);
                 let manifest_path = session.project_dir.join("project.json");
                 let mut manifest = read_json_value(&manifest_path, json!({}));
@@ -1744,6 +1955,22 @@ fn stop_recording(
     close_recording_indicator(&app);
     session.running.store(false, Ordering::Relaxed);
     request_session_stop(&session);
+    #[cfg(windows)]
+    let capture_dropped = if let Some(capture) = session.wgc_capture.as_mut() {
+        let dropped = capture.dropped_count();
+        capture.stop();
+        dropped
+    } else {
+        0
+    };
+    #[cfg(not(windows))]
+    let capture_dropped = 0_u64;
+    #[cfg(windows)]
+    if let Some(writer) = session.video_writer.take() {
+        if let Ok(Err(error)) = writer.join() {
+            session.failure.get_or_insert(error);
+        }
+    }
     let (status, forced_stop) =
         wait_for_child_with_timeout(&mut session.child, RECORDING_STOP_TIMEOUT)?;
     let observed_elapsed =
@@ -1816,6 +2043,8 @@ fn stop_recording(
         "originX": session.origin_x, "originY": session.origin_y,
         "width": session.width, "height": session.height,
         "fps": 30, "duration": duration,
+        "engine": if session.shared_capture_clock { "windows-graphics-capture" } else { "ffmpeg-gdigrab" },
+        "droppedFrames": capture_dropped,
         "audio": {
             "enabled": session.microphone_device.is_some(),
             "source": "microphone",
@@ -1899,6 +2128,85 @@ fn package_script(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     } else {
         Err("프로젝트 패키지 스크립트를 찾지 못했습니다.".to_string())
     }
+}
+
+fn transcription_script(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("scripts")
+        .join("transcribe_project.py");
+    if dev.exists() {
+        return Ok(dev);
+    }
+    let bundled = app
+        .path()
+        .resource_dir()
+        .map_err(|error| format!("앱 리소스 경로를 찾지 못했습니다: {error}"))?
+        .join("scripts")
+        .join("transcribe_project.py");
+    if bundled.exists() {
+        Ok(bundled)
+    } else {
+        Err("로컬 자막 스크립트를 찾지 못했습니다.".to_string())
+    }
+}
+
+const TRANSCRIPTION_MODEL_BYTES: u64 = 190_085_487;
+const TRANSCRIPTION_MODEL_NAME: &str = "ggml-small-q5_1.bin";
+
+fn transcription_model_root() -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA를 찾을 수 없습니다.".to_string())?;
+    Ok(local_app_data
+        .join("HeukCap")
+        .join("models")
+        .join("whisper"))
+}
+
+fn transcription_progress_path() -> Result<PathBuf, String> {
+    Ok(transcription_model_root()?.join("transcription.progress.json"))
+}
+
+fn cleanup_transcription_work_files() {
+    let Ok(model_root) = transcription_model_root() else {
+        return;
+    };
+    let Some(app_root) = model_root.parent().and_then(Path::parent) else {
+        return;
+    };
+    let work_root = app_root.join("transcription-work");
+    for name in ["input.wav", "captions.srt"] {
+        let _ = fs::remove_file(work_root.join(name));
+    }
+}
+
+fn transcription_model_installed(model_root: &Path) -> bool {
+    model_root
+        .join(TRANSCRIPTION_MODEL_NAME)
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == TRANSCRIPTION_MODEL_BYTES)
+}
+
+fn whisper_program() -> Result<PathBuf, String> {
+    if let Some(root) = BUNDLED_RUNTIME_ROOT.get() {
+        let program = root.join("whisper").join("whisper-cli.exe");
+        if program.is_file() {
+            return Ok(program);
+        }
+    }
+    if cfg!(debug_assertions) {
+        let program = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("runtime")
+            .join("windows-x86_64")
+            .join("whisper")
+            .join("whisper-cli.exe");
+        if program.is_file() {
+            return Ok(program);
+        }
+    }
+    Err("내장 로컬 자막 실행파일이 없습니다. 흙캡 전체 설치본을 다시 설치해 주세요.".to_string())
 }
 
 fn read_json_value(path: &Path, fallback: Value) -> Value {
@@ -2328,6 +2636,7 @@ fn save_project(app: tauri::AppHandle, request: SaveProjectRequest) -> Result<St
 fn render_project_blocking(
     app: tauri::AppHandle,
     request: RenderRequest,
+    control: Arc<RenderControl>,
 ) -> Result<String, String> {
     let project_dir = checked_project_dir(&request.project_dir)?;
     let progress_path = project_dir.join("render.progress.json");
@@ -2356,6 +2665,7 @@ fn render_project_blocking(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("렌더러 실행 실패: {e}"))?;
+        control.pid.store(child.id(), Ordering::Release);
         let _job = match RecordingJob::attach(&child) {
             Ok(job) => job,
             Err(error) => {
@@ -2366,9 +2676,16 @@ fn render_project_blocking(
                 ));
             }
         };
+        if control.cancel_requested.load(Ordering::Acquire) {
+            let _ = child.kill();
+        }
         let output = child
             .wait_with_output()
             .map_err(|e| format!("렌더러 종료 확인 실패: {e}"))?;
+        control.pid.store(0, Ordering::Release);
+        if control.cancel_requested.load(Ordering::Acquire) {
+            return Err("영상 내보내기를 중지했습니다.".to_string());
+        }
         if !output.status.success() {
             return Err(format!(
                 "렌더 실패: {}",
@@ -2382,6 +2699,9 @@ fn render_project_blocking(
             Ok(path)
         }
     })();
+    if result.is_err() {
+        cleanup_partial_exports(&project_dir);
+    }
     if let Err(error) = &result {
         let previous = read_json_value(&progress_path, json!({}));
         let _ = fs::write(
@@ -2406,6 +2726,7 @@ async fn render_project(
     request: RenderRequest,
     recorder_state: tauri::State<'_, RecorderState>,
     render_state: tauri::State<'_, RenderState>,
+    transcription_state: tauri::State<'_, TranscriptionState>,
 ) -> Result<String, String> {
     {
         let recorder_guard = recorder_state
@@ -2415,20 +2736,105 @@ async fn render_project(
         if recorder_guard.is_some() {
             return Err("녹화 중에는 영상을 렌더링할 수 없습니다.".to_string());
         }
+        if transcription_state.0.active.load(Ordering::Acquire) {
+            return Err("로컬 자막 작업이 끝난 뒤 영상을 렌더링해 주세요.".to_string());
+        }
         if render_state
             .0
+            .active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err("이미 영상 렌더링이 진행 중입니다.".to_string());
         }
     }
-    let result =
-        tauri::async_runtime::spawn_blocking(move || render_project_blocking(app, request))
-            .await
-            .map_err(|error| format!("렌더 작업 스레드 오류: {error}"));
-    render_state.0.store(false, Ordering::Release);
+    render_state
+        .0
+        .cancel_requested
+        .store(false, Ordering::Release);
+    render_state.0.pid.store(0, Ordering::Release);
+    let control = render_state.0.clone();
+    let worker_control = control.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        render_project_blocking(app, request, worker_control)
+    })
+    .await
+    .map_err(|error| format!("렌더 작업 스레드 오류: {error}"));
+    control.pid.store(0, Ordering::Release);
+    control.active.store(false, Ordering::Release);
     result?
+}
+
+fn cleanup_partial_exports(project_dir: &Path) {
+    let exports = project_dir.join("exports");
+    let Ok(entries) = fs::read_dir(exports) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".partial.mp4"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[tauri::command]
+fn cancel_render(
+    project_dir: String,
+    render_state: tauri::State<'_, RenderState>,
+) -> Result<(), String> {
+    let project_dir = checked_project_dir(&project_dir)?;
+    if !render_state.0.active.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    render_state
+        .0
+        .cancel_requested
+        .store(true, Ordering::Release);
+    let pid = render_state.0.pid.load(Ordering::Acquire);
+    if pid != 0 {
+        #[cfg(windows)]
+        {
+            let output = hidden_command("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output()
+                .map_err(|error| format!("렌더 프로세스 중지 실패: {error}"))?;
+            if !output.status.success() {
+                render_state
+                    .0
+                    .cancel_requested
+                    .store(false, Ordering::Release);
+                return Err(format!(
+                    "렌더 프로세스를 중지하지 못했습니다: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let output = hidden_command("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output()
+                .map_err(|error| format!("렌더 프로세스 중지 실패: {error}"))?;
+            if !output.status.success() {
+                render_state
+                    .0
+                    .cancel_requested
+                    .store(false, Ordering::Release);
+                return Err(format!(
+                    "렌더 프로세스를 중지하지 못했습니다: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+    }
+    cleanup_partial_exports(&project_dir);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2441,6 +2847,248 @@ fn render_status(project_dir: String) -> Result<Value, String> {
             "totalFrames": 0, "message": "렌더 작업을 기다리고 있습니다.", "output": ""
         }),
     ))
+}
+
+fn write_transcription_progress(status: &str, percent: f64, message: &str) {
+    let Ok(path) = transcription_progress_path() else {
+        return;
+    };
+    let _ = fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")));
+    let _ = write_json_checkpoint(
+        &path,
+        &json!({
+            "status": status,
+            "percent": percent,
+            "message": message,
+            "modelInstalled": transcription_model_root()
+                .map(|root| transcription_model_installed(&root))
+                .unwrap_or(false),
+            "expectedModelBytes": TRANSCRIPTION_MODEL_BYTES
+        }),
+    );
+}
+
+fn run_transcription_process(
+    mut command: Command,
+    control: Arc<TranscriptionControl>,
+) -> Result<Value, String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("로컬 자막 도구 실행 실패: {error}"))?;
+    control.pid.store(child.id(), Ordering::Release);
+    let _job = match RecordingJob::attach(&child) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "로컬 자막 프로세스를 안전하게 보호하지 못했습니다: {error}"
+            ));
+        }
+    };
+    if control.cancel_requested.load(Ordering::Acquire) {
+        let _ = child.kill();
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("로컬 자막 도구 종료 확인 실패: {error}"))?;
+    control.pid.store(0, Ordering::Release);
+    if control.cancel_requested.load(Ordering::Acquire) {
+        return Err("로컬 자막 만들기를 중지했습니다.".to_string());
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "로컬 자막 만들기에 실패했습니다.".to_string()
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result_line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| "로컬 자막 결과가 비어 있습니다.".to_string())?;
+    serde_json::from_str(result_line)
+        .map_err(|error| format!("로컬 자막 결과를 읽지 못했습니다: {error}"))
+}
+
+fn begin_transcription(
+    recorder_state: &RecorderState,
+    render_state: &RenderState,
+    transcription_state: &TranscriptionState,
+) -> Result<Arc<TranscriptionControl>, String> {
+    if recorder_state
+        .0
+        .lock()
+        .map_err(|_| "녹화 상태 잠금 오류".to_string())?
+        .is_some()
+    {
+        return Err("녹화를 종료한 뒤 로컬 자막을 만들어 주세요.".to_string());
+    }
+    if render_state.0.active.load(Ordering::Acquire) {
+        return Err("영상 내보내기가 끝난 뒤 로컬 자막을 만들어 주세요.".to_string());
+    }
+    if transcription_state
+        .0
+        .active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("이미 로컬 자막 작업이 진행 중입니다.".to_string());
+    }
+    transcription_state
+        .0
+        .cancel_requested
+        .store(false, Ordering::Release);
+    transcription_state.0.pid.store(0, Ordering::Release);
+    Ok(transcription_state.0.clone())
+}
+
+fn finish_transcription(control: &TranscriptionControl, result: &Result<Value, String>) {
+    control.pid.store(0, Ordering::Release);
+    control.active.store(false, Ordering::Release);
+    if let Err(error) = result {
+        if control.cancel_requested.load(Ordering::Acquire) {
+            write_transcription_progress("cancelled", 0.0, "로컬 자막 만들기를 중지했습니다.");
+        } else {
+            write_transcription_progress("error", 0.0, error);
+        }
+    }
+}
+
+#[tauri::command]
+fn transcription_status(
+    transcription_state: tauri::State<'_, TranscriptionState>,
+) -> Result<Value, String> {
+    let model_root = transcription_model_root()?;
+    let model_path = model_root.join(TRANSCRIPTION_MODEL_NAME);
+    let installed = transcription_model_installed(&model_root);
+    let model_bytes = model_path
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let mut status = read_json_value(
+        &transcription_progress_path()?,
+        json!({
+            "status": if installed { "ready" } else { "idle" },
+            "percent": if installed { 100.0 } else { 0.0 },
+            "message": if installed { "한국어 자막 모델이 준비되어 있습니다." } else { "처음 사용할 때 한국어 모델을 내려받습니다." }
+        }),
+    );
+    status["active"] = Value::Bool(transcription_state.0.active.load(Ordering::Acquire));
+    status["modelInstalled"] = Value::Bool(installed);
+    status["modelBytes"] = Value::from(model_bytes);
+    status["expectedModelBytes"] = Value::from(TRANSCRIPTION_MODEL_BYTES);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn download_transcription_model(
+    app: tauri::AppHandle,
+    recorder_state: tauri::State<'_, RecorderState>,
+    render_state: tauri::State<'_, RenderState>,
+    transcription_state: tauri::State<'_, TranscriptionState>,
+) -> Result<Value, String> {
+    let control = begin_transcription(&recorder_state, &render_state, &transcription_state)?;
+    let worker_control = control.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let model_root = transcription_model_root()?;
+        fs::create_dir_all(&model_root).map_err(|error| error.to_string())?;
+        let mut command = bundled_python_command()?;
+        command
+            .arg(transcription_script(&app)?)
+            .arg("download")
+            .arg(&model_root)
+            .arg(transcription_progress_path()?);
+        run_transcription_process(command, worker_control)
+    })
+    .await
+    .map_err(|error| format!("모델 다운로드 작업 스레드 오류: {error}"))?;
+    finish_transcription(&control, &result);
+    result
+}
+
+#[tauri::command]
+async fn transcribe_project(
+    app: tauri::AppHandle,
+    project_dir: String,
+    recorder_state: tauri::State<'_, RecorderState>,
+    render_state: tauri::State<'_, RenderState>,
+    transcription_state: tauri::State<'_, TranscriptionState>,
+) -> Result<Value, String> {
+    let project_dir = checked_project_dir(&project_dir)?;
+    let worker_project_dir = project_dir.clone();
+    let control = begin_transcription(&recorder_state, &render_state, &transcription_state)?;
+    let worker_control = control.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let model_root = transcription_model_root()?;
+        let mut command = bundled_python_command()?;
+        command
+            .arg(transcription_script(&app)?)
+            .arg("transcribe")
+            .arg(&model_root)
+            .arg(transcription_progress_path()?)
+            .arg("--project-dir")
+            .arg(&worker_project_dir)
+            .arg("--whisper")
+            .arg(whisper_program()?)
+            .arg("--ffmpeg")
+            .arg(find_ffmpeg()?);
+        run_transcription_process(command, worker_control)
+    })
+    .await
+    .map_err(|error| format!("로컬 자막 작업 스레드 오류: {error}"))?;
+    if control.cancel_requested.load(Ordering::Acquire) {
+        cleanup_transcription_work_files();
+    }
+    finish_transcription(&control, &result);
+    result
+}
+
+#[tauri::command]
+fn cancel_transcription(
+    transcription_state: tauri::State<'_, TranscriptionState>,
+) -> Result<(), String> {
+    if !transcription_state.0.active.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    transcription_state
+        .0
+        .cancel_requested
+        .store(true, Ordering::Release);
+    let pid = transcription_state.0.pid.load(Ordering::Acquire);
+    if pid != 0 {
+        #[cfg(windows)]
+        {
+            let output = hidden_command("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output()
+                .map_err(|error| format!("로컬 자막 프로세스 중지 실패: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "로컬 자막 프로세스를 중지하지 못했습니다: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let output = hidden_command("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output()
+                .map_err(|error| format!("로컬 자막 프로세스 중지 실패: {error}"))?;
+            if !output.status.success() {
+                return Err("로컬 자막 프로세스를 중지하지 못했습니다.".to_string());
+            }
+        }
+    }
+    write_transcription_progress("cancelled", 0.0, "로컬 자막 만들기를 중지했습니다.");
+    cleanup_transcription_work_files();
+    Ok(())
 }
 
 #[tauri::command]
@@ -2496,6 +3144,23 @@ mod tests {
         assert!(region.0 + region.2 <= 2560);
         assert!(region.1 >= -120);
         assert!(region.1 + region.3 <= 1440);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_wgc_start_failure_falls_back_to_gdigrab() {
+        let (capture, reason) = start_wgc_with_window_fallback(wgc_capture::CaptureRequest {
+            mode: "window".to_string(),
+            window_handle: Some(0),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            fps: 30,
+        })
+        .expect("window capture should offer the compatibility fallback");
+        assert!(capture.is_none());
+        assert!(reason.is_some());
     }
 
     #[test]
@@ -2737,6 +3402,16 @@ mod tests {
         assert_eq!(pointer.len(), 1);
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn window_recording_crops_odd_capture_dimensions_for_h264() {
+        assert_eq!(
+            recording_video_filter("window"),
+            Some("crop=trunc(iw/2)*2:trunc(ih/2)*2")
+        );
+        assert_eq!(recording_video_filter("screen"), None);
+        assert_eq!(recording_video_filter("region"), None);
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2746,6 +3421,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(RecorderState::default())
         .manage(RenderState::default())
+        .manage(TranscriptionState::default())
         .manage(CaptureSelectorState::default())
         .setup(|app| {
             initialize_bundled_runtime(app.handle()).map_err(std::io::Error::other)?;
@@ -2797,7 +3473,12 @@ pub fn run() {
             autosave_project,
             save_project,
             render_project,
+            cancel_render,
             render_status,
+            transcription_status,
+            download_transcription_model,
+            transcribe_project,
+            cancel_transcription,
             reveal_path
         ])
         .run(tauri::generate_context!())

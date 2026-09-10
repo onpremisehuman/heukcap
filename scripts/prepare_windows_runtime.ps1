@@ -25,15 +25,19 @@ if ((Split-Path -Leaf $runtimeRootFull) -ne "windows-x86_64") {
     throw "Refusing to replace an unexpected runtime directory: $runtimeRootFull"
 }
 
-$bundleId = "heukcap-windows-runtime-20260828-v1"
+$bundleId = "heukcap-windows-runtime-20260830-v2"
 $pythonVersion = "3.11.9"
 $ffmpegVersion = "8.0.1"
+$whisperVersion = "b4938"
 $pythonArchiveName = "python-$pythonVersion-embed-amd64.zip"
 $ffmpegArchiveName = "ffmpeg-$ffmpegVersion-essentials_build.zip"
+$whisperArchiveName = "whisper-bin-x64-$whisperVersion.zip"
 $pythonUrl = "https://www.python.org/ftp/python/$pythonVersion/$pythonArchiveName"
 $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/$ffmpegVersion/$ffmpegArchiveName"
+$whisperUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/$whisperVersion/whisper-bin-x64.zip"
 $pythonSha256 = "009D6BF7E3B2DDCA3D784FA09F90FE54336D5B60F0E0F305C37F400BF83CFD3B"
 $ffmpegSha256 = "E2AAEAA0FDBC397D4794828086424D4AAA2102CEF1FB6874F6FFD29C0B88B673"
+$whisperSha256 = "C2A4B60EDB11F7E11A9191FFB50929535527D4D91C9903DBE3E554583BBBC63D"
 $requirements = Join-Path $repoRoot "requirements-render-lock.txt"
 
 function Get-VerifiedDownload {
@@ -72,7 +76,8 @@ function Test-Runtime {
     $ffmpeg = Join-Path $Root "ffmpeg.exe"
     $ffprobe = Join-Path $Root "ffprobe.exe"
     $python = Join-Path $Root "python\python.exe"
-    foreach ($required in @($ffmpeg, $ffprobe, $python, (Join-Path $Root "runtime-manifest.json"))) {
+    $whisper = Join-Path $Root "whisper\whisper-cli.exe"
+    foreach ($required in @($ffmpeg, $ffprobe, $python, $whisper, (Join-Path $Root "runtime-manifest.json"))) {
         if (-not (Test-Path -LiteralPath $required)) {
             throw "Bundled runtime file is missing: $required"
         }
@@ -91,6 +96,21 @@ function Test-Runtime {
     if ($LASTEXITCODE -ne 0) {
         throw "Bundled Python module smoke test failed"
     }
+    $whisperStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $whisperStartInfo.FileName = $whisper
+    $whisperStartInfo.Arguments = "--version"
+    $whisperStartInfo.UseShellExecute = $false
+    $whisperStartInfo.CreateNoWindow = $true
+    $whisperStartInfo.RedirectStandardOutput = $true
+    $whisperStartInfo.RedirectStandardError = $true
+    $whisperProcess = [System.Diagnostics.Process]::Start($whisperStartInfo)
+    $whisperOutput = $whisperProcess.StandardOutput.ReadToEnd()
+    $whisperProcess.StandardError.ReadToEnd() | Out-Null
+    $whisperProcess.WaitForExit()
+    if ($whisperProcess.ExitCode -ne 0) {
+        throw "Bundled whisper.cpp smoke test failed"
+    }
+    $whisperOutput.Trim().Split([Environment]::NewLine) | Select-Object -First 1
 }
 
 $existingManifest = Join-Path $runtimeRootFull "runtime-manifest.json"
@@ -111,8 +131,10 @@ if (Test-Path -LiteralPath $existingManifest) {
 New-Item -ItemType Directory -Force -Path $CacheRoot | Out-Null
 $pythonArchive = Join-Path $CacheRoot $pythonArchiveName
 $ffmpegArchive = Join-Path $CacheRoot $ffmpegArchiveName
+$whisperArchive = Join-Path $CacheRoot $whisperArchiveName
 Get-VerifiedDownload -Url $pythonUrl -Destination $pythonArchive -ExpectedSha256 $pythonSha256
 Get-VerifiedDownload -Url $ffmpegUrl -Destination $ffmpegArchive -ExpectedSha256 $ffmpegSha256
+Get-VerifiedDownload -Url $whisperUrl -Destination $whisperArchive -ExpectedSha256 $whisperSha256
 
 $wheelCache = Join-Path $CacheRoot "wheels"
 New-Item -ItemType Directory -Force -Path $wheelCache | Out-Null
@@ -153,11 +175,27 @@ if ($null -eq $ffmpegBase) {
 Copy-Item -LiteralPath (Join-Path $ffmpegBase.FullName "bin\ffmpeg.exe") -Destination (Join-Path $staging "ffmpeg.exe")
 Copy-Item -LiteralPath (Join-Path $ffmpegBase.FullName "bin\ffprobe.exe") -Destination (Join-Path $staging "ffprobe.exe")
 
+$whisperExtract = Join-Path $staging ".whisper-extract"
+Expand-Archive -LiteralPath $whisperArchive -DestinationPath $whisperExtract -Force
+$whisperRelease = Join-Path $whisperExtract "Release"
+if (-not (Test-Path -LiteralPath (Join-Path $whisperRelease "whisper-cli.exe"))) {
+    throw "whisper.cpp archive layout is not recognized"
+}
+$whisperRoot = Join-Path $staging "whisper"
+New-Item -ItemType Directory -Force -Path $whisperRoot | Out-Null
+Copy-Item -LiteralPath (Join-Path $whisperRelease "whisper-cli.exe") -Destination $whisperRoot
+Copy-Item -LiteralPath (Join-Path $whisperRelease "whisper.dll") -Destination $whisperRoot
+Copy-Item -LiteralPath (Join-Path $whisperRelease "ggml.dll") -Destination $whisperRoot
+Copy-Item -LiteralPath (Join-Path $whisperRelease "ggml-base.dll") -Destination $whisperRoot
+Get-ChildItem -LiteralPath $whisperRelease -Filter "ggml-cpu-*.dll" | Copy-Item -Destination $whisperRoot
+
 $licenses = Join-Path $staging "licenses"
 New-Item -ItemType Directory -Force -Path $licenses | Out-Null
 Copy-Item -LiteralPath (Join-Path $pythonRoot "LICENSE.txt") -Destination (Join-Path $licenses "Python-3.11.9-LICENSE.txt")
 Copy-Item -LiteralPath (Join-Path $ffmpegBase.FullName "LICENSE") -Destination (Join-Path $licenses "FFmpeg-build-LICENSE.txt")
+Copy-Item -LiteralPath (Join-Path $repoRoot "third_party\whisper.cpp-LICENSE.txt") -Destination (Join-Path $licenses "whisper.cpp-MIT-LICENSE.txt")
 Remove-Item -LiteralPath $ffmpegExtract -Recurse -Force
+Remove-Item -LiteralPath $whisperExtract -Recurse -Force
 
 $manifest = [ordered]@{
     bundleId = $bundleId
@@ -176,6 +214,12 @@ $manifest = [ordered]@{
         version = $ffmpegVersion
         archive = $ffmpegArchiveName
         sha256 = $ffmpegSha256
+    }
+    whisperCpp = [ordered]@{
+        version = $whisperVersion
+        archive = $whisperArchiveName
+        sha256 = $whisperSha256
+        modelBundled = $false
     }
 }
 $manifestJson = $manifest | ConvertTo-Json -Depth 8

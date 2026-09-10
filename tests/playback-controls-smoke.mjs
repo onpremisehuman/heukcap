@@ -45,9 +45,10 @@ await page.addInitScript((payload) => {
     transformCallback(callback) { const id = callbackId++; callbacks.set(id, callback); return id; },
     unregisterCallback(id) { callbacks.delete(id); },
     convertFileSrc(filePath) { return `/@fs/${String(filePath).replaceAll("\\", "/")}`; },
-    async invoke(command) {
+    async invoke(command, args) {
       if (command === "list_projects") return [{ projectDir: payload.loaded.project.projectDir, name: payload.loaded.name, createdAt: payload.loaded.createdAt, updatedAt: payload.loaded.updatedAt, duration: 4, width: 1280, height: 720, captureMode: "full", clicks: 0, saved: true }];
       if (command === "load_project") return payload.loaded;
+      if (command === "render_project") { window.__LAST_RENDER_EDIT__ = args.request.edit; return `${payload.loaded.project.projectDir}/exports/speed-test.mp4`; }
       if (command === "plugin:event|listen") return 1;
       return null;
     },
@@ -61,8 +62,14 @@ await page.getByRole("button", { name: "열기" }).click();
 await page.waitForTimeout(250);
 
 const scrubber = page.getByLabel("재생 위치");
-const time = async () => Number(await scrubber.inputValue());
-const timelineDuration = Number(await scrubber.getAttribute("max"));
+const time = async () => Number(await scrubber.getAttribute("aria-valuenow"));
+const timelineDuration = Number(await scrubber.getAttribute("aria-valuemax"));
+const seekTo = async (seconds) => {
+  const box = await scrubber.boundingBox();
+  if (!box) throw new Error("timeline ruler is missing");
+  await page.mouse.click(box.x + box.width * seconds / timelineDuration, box.y + box.height / 2);
+};
+const formatTimelineTime = (value) => `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(Math.floor(value % 60)).padStart(2, "0")}.${Math.floor((value % 1) * 10)}`;
 const expectTime = async (expected, tolerance = 0.015) => {
   const actual = await time();
   if (Math.abs(actual - expected) > tolerance) throw new Error(`expected playhead ${expected}, got ${actual}`);
@@ -72,7 +79,16 @@ await page.getByLabel("재생 속도").selectOption("1.5");
 const videoRate = await page.locator("video").evaluate((video) => video.playbackRate);
 if (videoRate !== 1.5) throw new Error(`preview playback rate is ${videoRate}, expected 1.5`);
 
-await scrubber.fill("2");
+await page.getByRole("button", { name: "시퀀스" }).click();
+await page.getByLabel("최종 영상 속도").selectOption("4");
+const finalPreviewRate = await page.locator("video").evaluate((video) => video.playbackRate);
+if (finalPreviewRate !== 6) throw new Error(`combined preview playback rate is ${finalPreviewRate}, expected 6`);
+const expectedFinalDuration = `${formatTimelineTime(timelineDuration / 4)} 결과물`;
+if (!await page.getByText(expectedFinalDuration).isVisible()) throw new Error(`shortened final duration is not shown: ${expectedFinalDuration}`);
+await page.getByRole("button", { name: "MP4 내보내기" }).click();
+await page.waitForFunction(() => window.__LAST_RENDER_EDIT__?.exportSpeed === 4);
+
+await seekTo(2);
 await page.getByRole("button", { name: "이전 프레임" }).click();
 await expectTime(1.96);
 await page.getByRole("button", { name: "다음 프레임" }).click();
@@ -81,8 +97,16 @@ await page.getByRole("button", { name: "10초 앞으로" }).click();
 await expectTime(timelineDuration);
 await page.getByRole("button", { name: "10초 뒤로" }).click();
 await expectTime(0);
+await page.keyboard.press("ArrowRight");
+await expectTime(0.04);
 
-await scrubber.fill("2");
+const textLane = page.locator(".track-lane").nth(4);
+const textLaneBox = await textLane.boundingBox();
+if (!textLaneBox) throw new Error("text timeline lane is missing");
+await textLane.click({ position: { x: textLaneBox.width * 0.75, y: textLaneBox.height / 2 } });
+await expectTime(timelineDuration * 0.75, 0.04);
+
+await seekTo(2);
 await page.locator(".stage").click({ position: { x: 8, y: 8 } });
 await page.keyboard.press("ArrowRight");
 await expectTime(2.04);
@@ -97,17 +121,28 @@ await expectTime(0);
 await page.keyboard.press("End");
 await expectTime(timelineDuration);
 
-await scrubber.fill("2");
+await seekTo(2);
 await page.locator(".project-head input").focus();
 await page.keyboard.press("ArrowRight");
 await expectTime(2);
 
 await page.locator(".stage").click({ position: { x: 8, y: 8 } });
 await page.keyboard.press("Home");
-await page.getByRole("button", { name: "재생" }).click();
-await page.getByRole("button", { name: "일시정지" }).waitFor();
-await page.getByRole("button", { name: "일시정지" }).click();
-await page.getByRole("button", { name: "재생" }).waitFor();
+await page.getByRole("button", { name: "재생", exact: true }).click();
+await page.getByRole("button", { name: "일시정지", exact: true }).waitFor();
+await page.locator("video").evaluate((video) => video.pause());
+await page.waitForFunction(() => {
+  const video = document.querySelector("video");
+  return video && !video.paused;
+});
+await page.getByRole("button", { name: "일시정지", exact: true }).click();
+await page.getByRole("button", { name: "재생", exact: true }).waitFor();
+
+await seekTo(Math.max(0, timelineDuration - 0.12));
+await page.getByRole("button", { name: "재생", exact: true }).click();
+await page.waitForFunction(() => Number(document.querySelector('[aria-label="재생 위치"]')?.getAttribute("aria-valuenow") ?? -1) < 0.04, null, { timeout: 3000 });
+await page.getByRole("button", { name: "재생", exact: true }).waitFor({ timeout: 3000 });
+await expectTime(0, 0.04);
 
 const screenshot = path.resolve("tests/playback-controls-smoke.png");
 await page.screenshot({ path: screenshot, fullPage: true });

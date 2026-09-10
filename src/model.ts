@@ -7,6 +7,8 @@ export type CursorStyle = "clean" | "dark" | "accent" | "dot";
 export type ClickStyle = "ripple" | "glow" | "dot" | "spark" | "none";
 export type SubtitleStyle = "outline" | "box" | "highlight" | "youtube" | "lowerThird" | "bubble";
 export type SubtitlePosition = "top" | "center" | "bottom";
+export type SubtitleAlignment = "left" | "center" | "right";
+export type SubtitleFont = "malgunBold" | "malgun" | "gulim" | "batang" | "gungsuh";
 export type CaptureMode = "full" | "region" | "window" | "screen";
 
 export type PointerSample = { t: number; x: number; y: number; visible: boolean };
@@ -101,6 +103,7 @@ export type EditState = {
   backgroundA: string;
   backgroundB: string;
   cursorScale: number;
+  cursorTimeOffset: number;
   cursorStyle: CursorStyle;
   cursorColor: string;
   clickStyle: ClickStyle;
@@ -111,6 +114,11 @@ export type EditState = {
   zoomHoldDuration: number;
   zoomOutDuration: number;
   autoZoom: boolean;
+  disabledZooms: number[];
+  cropLeft: number;
+  cropRight: number;
+  cropTop: number;
+  cropBottom: number;
   trimStart: number;
   trimEnd: number;
   cuts: Cut[];
@@ -119,6 +127,8 @@ export type EditState = {
   markIn: number | null;
   markOut: number | null;
   subtitleSize: number;
+  subtitleFont: SubtitleFont;
+  subtitleAlignment: SubtitleAlignment;
   subtitleStyle: SubtitleStyle;
   subtitlePosition: SubtitlePosition;
   subtitleColor: string;
@@ -127,6 +137,9 @@ export type EditState = {
   subtitleBackgroundOpacity: number;
   subtitleOutlineColor: string;
   subtitleOutlineWidth: number;
+  audioGain: number;
+  audioMuted: boolean;
+  exportSpeed: number;
   zooms: never[];
 };
 
@@ -142,6 +155,7 @@ export const initialEdit: EditState = {
   backgroundA: "#102033",
   backgroundB: "#3770bf",
   cursorScale: 1.15,
+  cursorTimeOffset: 0,
   cursorStyle: "accent",
   cursorColor: "#cef26d",
   clickStyle: "ripple",
@@ -152,6 +166,11 @@ export const initialEdit: EditState = {
   zoomHoldDuration: 1.25,
   zoomOutDuration: 0.62,
   autoZoom: true,
+  disabledZooms: [],
+  cropLeft: 0,
+  cropRight: 0,
+  cropTop: 0,
+  cropBottom: 0,
   trimStart: 0,
   trimEnd: 0,
   cuts: [],
@@ -160,6 +179,8 @@ export const initialEdit: EditState = {
   markIn: null,
   markOut: null,
   subtitleSize: 42,
+  subtitleFont: "malgunBold",
+  subtitleAlignment: "center",
   subtitleStyle: "box",
   subtitlePosition: "bottom",
   subtitleColor: "#ffffff",
@@ -167,7 +188,10 @@ export const initialEdit: EditState = {
   subtitleBackgroundColor: "#102033",
   subtitleBackgroundOpacity: 0.8,
   subtitleOutlineColor: "#000000",
-  subtitleOutlineWidth: 1,
+  subtitleOutlineWidth: 0,
+  audioGain: 1,
+  audioMuted: false,
+  exportSpeed: 1,
   zooms: [],
 };
 

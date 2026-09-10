@@ -12,6 +12,14 @@
 
 FFmpeg and FFprobe are separate executables invoked through files and standard input/output. They are not linked into the MIT-licensed 흙캡 executable.
 
+## whisper.cpp b4938
+
+- Project: https://github.com/ggml-org/whisper.cpp
+- Windows x64 release: https://github.com/ggml-org/whisper.cpp/releases/tag/b4938
+- License: MIT
+- License text: `runtime/licenses/whisper.cpp-MIT-LICENSE.txt`
+- The `small-q5_1` multilingual model is not bundled. It is downloaded only when the user starts local transcription and is stored under the user's local application data.
+
 ## Python 3.11.9
 
 - Project: https://www.python.org/

@@ -16,14 +16,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from render_project import (  # noqa: E402
     audio_filter_for_intervals,
     camera_at,
+    cursor_render_time,
     draw_click_effect,
     draw_cursor,
     draw_subtitle,
+    export_speed,
     generate_zoom_segments,
     next_export_path,
     parse_subtitle_runs,
     prepare_pointer,
     sequence_intervals,
+    source_time_at,
     write_render_progress,
 )
 
@@ -39,16 +42,29 @@ class RenderLogicTests(unittest.TestCase):
         np.testing.assert_allclose(times, [0.0, 0.1, 0.2])
         np.testing.assert_allclose(positions, [[0.0, 0.0], [120.0, 40.0], [360.0, 100.0]])
 
+    def test_cursor_uses_shared_clock_default_and_editable_legacy_override(self):
+        self.assertAlmostEqual(cursor_render_time(1.0, {}), 1.0)
+        self.assertAlmostEqual(cursor_render_time(1.0, {"cursorTimeOffset": 0.12}), 0.88)
+        self.assertEqual(cursor_render_time(0.04, {}), 0.04)
+        self.assertAlmostEqual(cursor_render_time(1.0, {"cursorTimeOffset": 2}), 0.7)
+
     def test_export_names_are_korean_and_increment_per_project(self):
         with tempfile.TemporaryDirectory() as directory:
             exports = Path(directory)
             target_date = date(2026, 8, 28)
-            self.assertEqual(next_export_path(exports, target_date).name, "흙캡_녹화_20260828_000.mp4")
+            self.assertEqual(next_export_path(exports, export_date=target_date).name, "흙캡_녹화_20260828_000.mp4")
             (exports / "흙캡_녹화_20260828_000.mp4").touch()
             (exports / "흙캡_녹화_20260828_002.mp4").touch()
             (exports / "흙캡_녹화_20260827_099.mp4").touch()
             (exports / "HeukCap_20260828_060210.mp4").touch()
-            self.assertEqual(next_export_path(exports, target_date).name, "흙캡_녹화_20260828_003.mp4")
+            self.assertEqual(next_export_path(exports, export_date=target_date).name, "흙캡_녹화_20260828_003.mp4")
+
+    def test_export_names_use_safe_project_name_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exports = Path(directory)
+            self.assertEqual(next_export_path(exports, "교육: 사용자/등록").name, "교육_ 사용자_등록.mp4")
+            (exports / "교육_ 사용자_등록.mp4").touch()
+            self.assertEqual(next_export_path(exports, "교육: 사용자/등록").name, "교육_ 사용자_등록_002.mp4")
 
     def test_zoom_timing_is_carried_into_segments(self):
         segments = generate_zoom_segments(
@@ -65,6 +81,12 @@ class RenderLogicTests(unittest.TestCase):
         midpoint = segments[0]["start"] + 0.9
         _, _, zoom = camera_at(midpoint, segments, 1280, 720, 0.7, 0.8)
         self.assertGreater(zoom, 1.3)
+
+    def test_camera_uses_cropped_source_center_when_zoom_is_idle(self):
+        center_x, center_y, zoom = camera_at(
+            0.0, [], 1920, 1080, 0.4, 0.5, base_center=(1100.0, 510.0)
+        )
+        self.assertEqual((center_x, center_y, zoom), (1100.0, 510.0, 1.0))
 
     def test_every_click_and_cursor_preset_draws(self):
         blank = np.zeros((240, 320, 3), dtype=np.uint8)
@@ -93,6 +115,26 @@ class RenderLogicTests(unittest.TestCase):
         self.assertIn("[a0][a1]concat=n=2:v=0:a=1[ajoined]", expression)
         self.assertTrue(expression.endswith("[ajoined]apad,atrim=duration=4.500000,asetpts=PTS-STARTPTS[aout]"))
 
+    def test_audio_filter_applies_volume_and_mute(self):
+        lowered = audio_filter_for_intervals([(0.0, 2.0)], gain=0.65)
+        self.assertIn("volume=0.6500", lowered)
+        muted = audio_filter_for_intervals([(0.0, 2.0)], gain=1.0, muted=True)
+        self.assertIn("volume=0", muted)
+
+    def test_export_speed_shortens_audio_without_changing_pitch_filter_chain(self):
+        expression = audio_filter_for_intervals([(5.0, 7.5), (1.0, 3.0)], speed=2.0)
+        self.assertIn("atempo=2.000000", expression)
+        self.assertIn("atrim=duration=2.250000", expression)
+
+    def test_export_speed_clamps_and_maps_output_clock_to_edit_clock(self):
+        self.assertEqual(export_speed({}), 1.0)
+        self.assertEqual(export_speed({"exportSpeed": 1.5}), 1.5)
+        self.assertEqual(export_speed({"exportSpeed": 9}), 4.0)
+        self.assertIn("atempo=2.000000,atempo=2.000000", audio_filter_for_intervals([(0.0, 4.0)], speed=4.0))
+        intervals = [(5.0, 7.5), (1.0, 3.0)]
+        self.assertAlmostEqual(source_time_at(1.0 * export_speed({"exportSpeed": 2}), intervals), 7.0)
+        self.assertAlmostEqual(source_time_at(1.5 * export_speed({"exportSpeed": 2}), intervals), 1.5)
+
     def test_render_progress_is_atomic_and_complete(self):
         with tempfile.TemporaryDirectory() as directory:
             progress_path = Path(directory) / "render.progress.json"
@@ -120,6 +162,8 @@ class RenderLogicTests(unittest.TestCase):
                 "subtitleStyle": style,
                 "subtitlePosition": "center" if style == "youtube" else "bottom",
                 "subtitleSize": 42,
+                "subtitleFont": "malgunBold",
+                "subtitleAlignment": "center",
                 "subtitleColor": "#ffffff" if style != "bubble" else "#102033",
                 "subtitleAccentColor": "#cef26d",
                 "subtitleBackgroundColor": "#ffffff" if style == "bubble" else "#102033",
@@ -131,6 +175,32 @@ class RenderLogicTests(unittest.TestCase):
             self.assertGreater(int(frame.sum()), 0, style)
             fingerprints.add(int(frame.sum()))
         self.assertEqual(len(fingerprints), 6)
+
+    def test_subtitle_font_and_horizontal_alignment_are_applied(self):
+        blank = np.zeros((540, 960, 3), dtype=np.uint8)
+        base = {
+            "subtitleStyle": "lowerThird",
+            "subtitlePosition": "center",
+            "subtitleSize": 42,
+            "subtitleFont": "batang",
+            "subtitleColor": "#ffffff",
+            "subtitleAccentColor": "#cef26d",
+            "subtitleBackgroundColor": "#102033",
+            "subtitleBackgroundOpacity": 0,
+            "subtitleOutlineColor": "#000000",
+            "subtitleOutlineWidth": 0,
+        }
+        frames = [
+            draw_subtitle(blank.copy(), {"text": "정렬 확인"}, {**base, "subtitleAlignment": alignment})
+            for alignment in ("left", "center", "right")
+        ]
+
+        def center_x(frame):
+            xs = np.where(np.any(frame > 0, axis=2))[1]
+            return float(xs.mean())
+
+        self.assertLess(center_x(frames[0]), center_x(frames[1]))
+        self.assertLess(center_x(frames[1]), center_x(frames[2]))
 
 
 if __name__ == "__main__":

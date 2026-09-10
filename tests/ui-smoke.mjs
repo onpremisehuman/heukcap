@@ -69,7 +69,7 @@ console.log(JSON.stringify(results, null, 2));
 for (const result of results) {
   if (result.consoleErrors.length || result.failedRequests.length) throw new Error(`${result.target.name}: console/network error`);
   if (result.metrics.overflowX || result.metrics.overflowY) throw new Error(`${result.target.name}: viewport overflow`);
-  if (result.metrics.appName !== "흙캡" || !result.metrics.title.startsWith("흙캡")) throw new Error(`${result.target.name}: product name mismatch`);
+  if (!result.metrics.appName?.startsWith("흙캡 v0.4.6") || !result.metrics.title.startsWith("흙캡")) throw new Error(`${result.target.name}: product name/version mismatch`);
   const { clampedRegion, leftMonitor, clippedWindow, outsideWindow } = result.selectorGeometry;
   if (clampedRegion.x + clampedRegion.width > 1920 || clampedRegion.y + clampedRegion.height > 1080) throw new Error(`${result.target.name}: selected region overflow`);
   if (!leftMonitor || leftMonitor.left !== 0 || leftMonitor.width !== 50) throw new Error(`${result.target.name}: negative monitor overlay mismatch`);

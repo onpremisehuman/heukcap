@@ -76,8 +76,15 @@ await page.locator(".sequence-clip").waitFor();
 await page.locator(".timeline-playhead").waitFor();
 await page.locator(".stage").click();
 
-await page.getByLabel("재생 위치").fill("5");
-await page.locator(".transport-time b").filter({ hasText: "00:05.0" }).waitFor();
+async function seekTo(seconds) {
+  const ruler = page.getByLabel("재생 위치");
+  const box = await ruler.boundingBox();
+  if (!box) throw new Error("timeline ruler is missing");
+  await page.mouse.click(box.x + box.width * seconds / 12, box.y + box.height / 2);
+}
+
+await seekTo(5);
+await page.waitForFunction(() => Math.abs(Number(document.querySelector('[aria-label="재생 위치"]')?.getAttribute("aria-valuenow")) - 5) < 0.03);
 const playheadAtFive = await page.locator(".timeline-playhead").boundingBox();
 if (!playheadAtFive || playheadAtFive.x <= 100) throw new Error("visible timeline playhead did not move to 5 seconds");
 await page.locator(".stage").click();
@@ -101,12 +108,15 @@ const caption = page.getByLabel("자막 내용");
 await caption.waitFor();
 if (!(await caption.evaluate((element) => element === document.activeElement))) throw new Error("Ctrl+T did not focus the new caption");
 await caption.fill("프리미어 단축키 자막");
+await page.keyboard.press("Control+Enter");
+if (await page.getByLabel("자막 내용").count() !== 2) throw new Error("Ctrl+Enter did not create a caption while typing");
+if (!(await page.getByLabel("자막 내용").nth(1).evaluate((element) => element === document.activeElement))) throw new Error("Ctrl+Enter did not focus the next caption");
 await page.locator(".stage").click();
 
-await page.getByLabel("재생 위치").fill("4");
+await seekTo(4);
 await page.locator(".stage").click();
 await page.keyboard.press("i");
-await page.getByLabel("재생 위치").fill("8");
+await seekTo(8);
 await page.locator(".stage").click();
 await page.keyboard.press("o");
 if (await page.locator(".timeline-marks .in").count() !== 1 || await page.locator(".timeline-marks .out").count() !== 1) throw new Error("I/O markers were not created");

@@ -207,7 +207,7 @@ $manifest = [ordered]@{
         packages = [ordered]@{
             numpy = "2.2.6"
             opencvPythonHeadless = "4.13.0.90"
-            Pillow = "12.1.0"
+            Pillow = "12.3.0"
         }
     }
     ffmpeg = [ordered]@{

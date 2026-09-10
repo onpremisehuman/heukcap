@@ -38,7 +38,7 @@ FFmpeg and FFprobe are separate executables invoked through files and standard i
 - License: Apache-2.0
 - License files and bundled third-party notices are preserved in the Python wheel contents.
 
-## Pillow 12.1.0
+## Pillow 12.3.0
 
 - Project: https://python-pillow.org/
 - License: HPND

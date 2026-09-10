@@ -1,4 +1,10 @@
-# 흙캡
+<p align="center">
+  <img src="design/heukcap-record-symbol.svg" alt="흙캡 로고" width="96">
+</p>
+
+<h1 align="center">흙캡</h1>
+
+<p align="center">교육·시연 영상을 위한 로컬 화면 기록 도구</p>
 
 [![Latest release](https://img.shields.io/github/v/release/onpremisehuman/heukcap?display_name=tag&sort=semver)](https://github.com/onpremisehuman/heukcap/releases/latest) [![License: MIT](https://img.shields.io/badge/license-MIT-2f855a)](LICENSE) [![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](https://github.com/onpremisehuman/heukcap/releases/latest)
 

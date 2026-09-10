@@ -47,7 +47,13 @@
 
 VIDEO·AUDIO·CLICK·ZOOM·TEXT 트랙을 한 화면에서 확인합니다. 빈 타임라인을 클릭하면 재생헤드가 이동하며, 영상이 끝나면 자동으로 첫 프레임으로 돌아갑니다.
 
-![흙캡 편집 화면과 효과 타임라인](docs/screenshots/editor-overview.png)
+### 화면·특정 창 선택
+
+녹화 전에 실제 화면 위에서 모니터·창·영역을 고릅니다. 다중 모니터에서는 화면별 선택이 가능하고, 특정 창 모드에서는 창 위에 이름과 크기가 표시됩니다.
+
+![흙캡 모니터 선택 오버레이](docs/screenshots/capture-selector-screen.png)
+
+![흙캡 특정 창 선택 오버레이](docs/screenshots/capture-selector-window.png)
 
 ### 프로젝트 보관함
 

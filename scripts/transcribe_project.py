@@ -8,11 +8,13 @@ import re
 import shutil
 import subprocess
 import sys
-from http.client import HTTPSConnection
+import urllib.request
+from urllib.parse import urlparse
 from pathlib import Path
 
 
 MODEL_NAME = "ggml-small-q5_1.bin"
+MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-small-q5_1.bin"
 MODEL_HOST = "huggingface.co"
 MODEL_PATH = "/ggerganov/whisper.cpp/resolve/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-small-q5_1.bin"
 MODEL_BYTES = 190_085_487
@@ -46,38 +48,35 @@ def download_model(model_root: Path, progress_path: Path) -> Path:
         model_path.unlink()
 
     existing = partial_path.stat().st_size if partial_path.exists() else 0
-    headers = {"User-Agent": "HeukCap/0.4 local transcription", "Accept-Encoding": "identity"}
+    endpoint = urlparse(MODEL_URL)
+    if endpoint.scheme != "https" or endpoint.hostname != MODEL_HOST or endpoint.path != MODEL_PATH:
+        raise RuntimeError("자막 모델 주소가 허용된 HTTPS 주소가 아닙니다.")
+    request = urllib.request.Request(MODEL_URL, headers={"User-Agent": "HeukCap/0.4 local transcription"})
     if 0 < existing < MODEL_BYTES:
-        headers["Range"] = f"bytes={existing}-"
-    connection = HTTPSConnection(MODEL_HOST, timeout=60)
-    try:
-        connection.request("GET", MODEL_PATH, headers=headers)
-        response = connection.getresponse()
-        if response.status not in (200, 206):
-            raise RuntimeError(f"모델 다운로드 요청이 거부되었습니다: HTTP {response.status}")
-        append = existing > 0 and response.status == 206
-        if not append:
-            existing = 0
-        mode = "ab" if append else "wb"
-        downloaded = existing
-        with response, partial_path.open(mode) as destination:
-            while True:
-                block = response.read(1024 * 1024)
-                if not block:
-                    break
-                destination.write(block)
-                downloaded += len(block)
-                write_progress(
-                    progress_path,
-                    "downloading",
-                    downloaded / MODEL_BYTES * 100,
-                    f"한국어 자막 모델 내려받는 중 · {downloaded // (1024 * 1024)} / {MODEL_BYTES // (1024 * 1024)} MB",
-                    bytesDownloaded=downloaded,
-                    totalBytes=MODEL_BYTES,
-                    modelInstalled=False,
-                )
-    finally:
-        connection.close()
+        request.add_header("Range", f"bytes={existing}-")
+    # The endpoint is validated against the fixed HTTPS host/path immediately above.
+    response = urllib.request.urlopen(request, timeout=60)  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+    append = existing > 0 and getattr(response, "status", 200) == 206
+    if not append:
+        existing = 0
+    mode = "ab" if append else "wb"
+    downloaded = existing
+    with response, partial_path.open(mode) as destination:
+        while True:
+            block = response.read(1024 * 1024)
+            if not block:
+                break
+            destination.write(block)
+            downloaded += len(block)
+            write_progress(
+                progress_path,
+                "downloading",
+                downloaded / MODEL_BYTES * 100,
+                f"한국어 자막 모델 내려받는 중 · {downloaded // (1024 * 1024)} / {MODEL_BYTES // (1024 * 1024)} MB",
+                bytesDownloaded=downloaded,
+                totalBytes=MODEL_BYTES,
+                modelInstalled=False,
+            )
     if downloaded != MODEL_BYTES:
         raise RuntimeError(f"모델 크기가 올바르지 않습니다: {downloaded} / {MODEL_BYTES} bytes")
     write_progress(progress_path, "verifying", 99, "내려받은 자막 모델을 한 번 확인하는 중입니다.", modelInstalled=False)

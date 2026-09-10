@@ -1,0 +1,31 @@
+# Tauri's Linux/macOS transitive dependency graph includes these advisory-only,
+# unmaintained crates even though HeukCap is built and distributed for Windows.
+# Keep the exceptions explicit so the scanner still reports new advisories.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0429"
+reason = "Transitive glib 0.18 dependency from GTK 0.18; the advisory is fixed only in glib >= 0.20, which is outside the GTK line used by Tauri 2."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+reason = "Transitive proc-macro-error dependency from GTK 0.18; RustSec lists no patched version and it is not used by the Windows runtime path."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0080"
+reason = "Transitive unic-common dependency from urlpattern; RustSec lists no patched version and urlpattern is pulled by Tauri utilities."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0081"
+reason = "Transitive unic-char-property dependency from urlpattern; RustSec lists no patched version and urlpattern is pulled by Tauri utilities."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0098"
+reason = "Transitive unic-ucd-version dependency from urlpattern; RustSec lists no patched version and urlpattern is pulled by Tauri utilities."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0075"
+reason = "Transitive unic-char-range dependency from urlpattern; RustSec lists no patched version and urlpattern is pulled by Tauri utilities."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0100"
+reason = "Transitive unic-ucd-ident dependency from urlpattern; RustSec lists no patched version and urlpattern is pulled by Tauri utilities."
